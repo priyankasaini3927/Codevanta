@@ -7,13 +7,24 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.v1.auth import CSRF_HEADER_NAME, get_auth_service
 from app.core.config import Settings
-from app.core.exceptions import OAuthProviderError, OAuthStateError, UnauthorizedError
-from app.core.security import decrypt_token, encrypt_token, hash_token
+from app.core.exceptions import (
+    OAuthConfigurationError,
+    OAuthProviderError,
+    OAuthStateError,
+    UnauthorizedError,
+)
+from app.core.security import (
+    decrypt_token,
+    encrypt_token,
+    generate_csrf_token,
+    hash_token,
+    verify_csrf_token,
+)
 from app.models.github_oauth_token import GitHubOAuthToken
 from app.models.oauth_state import OAuthState
 from app.models.user import User
@@ -220,6 +231,19 @@ def test_refresh_token_is_preserved_or_replaced_as_directed(
         identity,
         {
             "access_token": "replacement-access",
+            "refresh_token": "replacement-refresh-without-expiry",
+        },
+    )
+    auth_db.commit()
+    assert decrypt_token(
+        stored.refresh_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY
+    ) == "replacement-refresh-without-expiry"
+    assert stored.refresh_token_expires_at is None
+
+    service._sync_user_and_token(
+        identity,
+        {
+            "access_token": "replacement-access",
             "refresh_token": "replacement-refresh",
             "refresh_token_expires_in": 3600,
         },
@@ -245,12 +269,29 @@ def test_refresh_token_is_preserved_or_replaced_as_directed(
     assert no_refresh.refresh_token_expires_at is None
 
 
+def test_invalid_fernet_key_fails_oauth_before_database_work(
+    auth_db: Session, auth_settings: Settings
+) -> None:
+    secret_value = "invalid-encryption-key-secret"
+    bad_settings = auth_settings.model_copy(
+        update={"TOKEN_ENCRYPTION_KEY": secret_value}
+    )
+    service = make_service(auth_db, bad_settings)
+
+    with pytest.raises(OAuthConfigurationError) as error:
+        service.begin_github_login()
+
+    assert secret_value not in str(error.value)
+    assert auth_db.scalars(select(OAuthState)).all() == []
+
+
 @pytest.mark.parametrize(
     "token_payload",
     [
         {},
         {"access_token": ""},
         {"access_token": "valid", "expires_in": True},
+        {"access_token": "valid", "expires_in": 10**100},
         {"access_token": "valid", "refresh_token": ""},
         {"access_token": "valid", "refresh_token_expires_in": 3600},
     ],
@@ -270,8 +311,12 @@ def test_malformed_token_payloads_are_provider_errors(
     "identity",
     [
         {"id": True, "login": "octo"},
+        {"id": 1.0, "login": "octo"},
+        {"id": "1", "login": "octo"},
         {"id": 0, "login": "octo"},
         {"id": 1, "login": ""},
+        {"id": 1, "login": "   "},
+        [],
     ],
 )
 def test_malformed_github_identity_is_rejected(
@@ -318,19 +363,39 @@ def test_session_activity_updates_only_after_configured_interval(
     session = auth_db.scalar(select(UserSession).where(UserSession.user_id == user.id))
     assert session is not None
 
+    updates: list[str] = []
+    commits: list[object] = []
+
+    @event.listens_for(auth_db.bind, "before_cursor_execute")
+    def record_session_update(connection, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().lower().startswith("update user_sessions"):
+            updates.append(statement)
+
+    @event.listens_for(auth_db, "after_commit")
+    def record_commit(session):
+        commits.append(session)
+
     recent_activity = service._now() - timedelta(minutes=5)
     session.last_used_at = recent_activity
     auth_db.commit()
+    updates.clear()
+    commits.clear()
     service.validate_session(raw_session)
     auth_db.refresh(session)
     assert session.last_used_at == recent_activity
+    assert updates == []
+    assert commits == []
 
     stale_activity = service._now() - timedelta(minutes=16)
     session.last_used_at = stale_activity
     auth_db.commit()
+    updates.clear()
+    commits.clear()
     service.validate_session(raw_session)
     auth_db.refresh(session)
     assert session.last_used_at > stale_activity
+    assert len(updates) == 1
+    assert commits == [auth_db]
 
 
 def test_callback_sets_secure_cookie_attributes(app, auth_settings: Settings) -> None:
@@ -357,6 +422,61 @@ def test_callback_sets_secure_cookie_attributes(app, auth_settings: Settings) ->
     assert "samesite=lax" in cookie
     assert "secure" not in cookie
     assert auth_settings.CSRF_COOKIE_NAME in cookie
+    set_cookie_headers = response.headers.get_list("set-cookie")
+    session_cookie = next(
+        value.lower()
+        for value in set_cookie_headers
+        if value.startswith(f"{auth_settings.SESSION_COOKIE_NAME}=")
+    )
+    csrf_cookie_header = next(
+        value.lower()
+        for value in set_cookie_headers
+        if value.startswith(f"{auth_settings.CSRF_COOKIE_NAME}=")
+    )
+    assert "httponly" in session_cookie
+    assert "httponly" not in csrf_cookie_header
+    csrf_token = response.cookies.get(auth_settings.CSRF_COOKIE_NAME)
+    assert csrf_token is not None
+    assert "test-session-cookie" not in csrf_token
+    assert verify_csrf_token(
+        csrf_token, "test-session-cookie", auth_settings.TOKEN_ENCRYPTION_KEY
+    )
+    assert not verify_csrf_token(
+        csrf_token, "different-session", auth_settings.TOKEN_ENCRYPTION_KEY
+    )
+
+
+def test_callback_rotates_csrf_token_for_each_new_session(app, auth_settings: Settings) -> None:
+    session_tokens = iter(("session-one", "session-two"))
+
+    class CallbackService:
+        settings = auth_settings
+
+        def complete_github_login(self, code: str, state: str):
+            return object(), next(session_tokens)
+
+        def trusted_frontend_url(self) -> str:
+            return auth_settings.FRONTEND_URL
+
+    app.state.settings = auth_settings
+    app.dependency_overrides[get_auth_service] = lambda: CallbackService()
+    client = TestClient(app, follow_redirects=False)
+
+    first = client.get("/api/v1/auth/github/callback?code=code&state=state")
+    second = client.get("/api/v1/auth/github/callback?code=code&state=state")
+    first_csrf = first.cookies.get(auth_settings.CSRF_COOKIE_NAME)
+    second_csrf = second.cookies.get(auth_settings.CSRF_COOKIE_NAME)
+
+    assert first_csrf and second_csrf and first_csrf != second_csrf
+    assert verify_csrf_token(
+        first_csrf, "session-one", auth_settings.TOKEN_ENCRYPTION_KEY
+    )
+    assert verify_csrf_token(
+        second_csrf, "session-two", auth_settings.TOKEN_ENCRYPTION_KEY
+    )
+    assert not verify_csrf_token(
+        first_csrf, "session-two", auth_settings.TOKEN_ENCRYPTION_KEY
+    )
 
 
 def test_production_callback_cookie_is_secure_and_httponly(app) -> None:
@@ -404,12 +524,17 @@ def test_logout_requires_matching_csrf_double_submit_token(app, auth_settings: S
     app.state.settings = auth_settings
     app.dependency_overrides[get_auth_service] = lambda: logout_service
     client = TestClient(app)
+    session_token = "session-token"
+    csrf_token = generate_csrf_token(session_token, auth_settings.TOKEN_ENCRYPTION_KEY)
     cookies = {
-        auth_settings.SESSION_COOKIE_NAME: "session-token",
-        auth_settings.CSRF_COOKIE_NAME: "csrf-token",
+        auth_settings.SESSION_COOKIE_NAME: session_token,
+        auth_settings.CSRF_COOKIE_NAME: csrf_token,
     }
 
-    missing = client.post("/api/v1/auth/logout", cookies=cookies)
+    missing = client.post(
+        "/api/v1/auth/logout",
+        cookies=cookies,
+    )
     assert missing.status_code == 403
     assert missing.json()["error"]["code"] == "csrf_validation_failed"
 
@@ -421,10 +546,38 @@ def test_logout_requires_matching_csrf_double_submit_token(app, auth_settings: S
     assert mismatch.status_code == 403
     assert mismatch.json()["error"]["code"] == "csrf_validation_failed"
 
+    missing_cookie = client.post(
+        "/api/v1/auth/logout",
+        cookies={auth_settings.SESSION_COOKIE_NAME: session_token},
+        headers={CSRF_HEADER_NAME: csrf_token},
+    )
+    assert missing_cookie.status_code == 403
+
     valid = client.post(
         "/api/v1/auth/logout",
         cookies=cookies,
-        headers={CSRF_HEADER_NAME: "csrf-token"},
+        headers={CSRF_HEADER_NAME: csrf_token},
     )
     assert valid.status_code == 200
-    assert logout_service.logged_out_token == "session-token"
+    assert logout_service.logged_out_token == session_token
+
+    set_cookie_headers = valid.headers.get_list("set-cookie")
+    assert len(set_cookie_headers) == 2
+    session_cookie = next(
+        value.lower()
+        for value in set_cookie_headers
+        if value.startswith(f"{auth_settings.SESSION_COOKIE_NAME}=")
+    )
+    csrf_cookie = next(
+        value.lower()
+        for value in set_cookie_headers
+        if value.startswith(f"{auth_settings.CSRF_COOKIE_NAME}=")
+    )
+    for cookie in (session_cookie, csrf_cookie):
+        assert "max-age=0" in cookie
+        assert "path=/" in cookie
+        assert "samesite=lax" in cookie
+    assert "httponly" in session_cookie
+    assert "httponly" not in csrf_cookie
+    assert "secure" not in session_cookie
+    assert "secure" not in csrf_cookie

@@ -15,6 +15,7 @@ from app.core.security import (
     generate_pkce_pair,
     generate_session_token,
     hash_token,
+    verify_csrf_token,
     verify_token_hash,
 )
 
@@ -58,12 +59,26 @@ def test_session_token_generation_and_hashing() -> None:
     assert verify_token_hash("wrong-token", hash_1) is False
 
 
-def test_csrf_token_generation() -> None:
-    token_1 = generate_csrf_token()
-    token_2 = generate_csrf_token()
+def test_csrf_token_generation_and_session_binding() -> None:
+    key = Fernet.generate_key().decode("utf-8")
+    session_token = "session-secret-for-tests"
+    token_1 = generate_csrf_token(session_token, key)
+    token_2 = generate_csrf_token(session_token, key)
 
-    assert len(token_1) >= 32
     assert token_1 != token_2
+    assert verify_csrf_token(token_1, session_token, key)
+    assert verify_csrf_token(token_2, session_token, key)
+
+
+def test_csrf_token_rejects_invalid_signature_or_other_session() -> None:
+    key = Fernet.generate_key().decode("utf-8")
+    token = generate_csrf_token("session-one", key)
+    version, nonce, signature = token.split(".")
+    tampered = f"{version}.{nonce}.{('0' if signature[0] != '0' else '1')}{signature[1:]}"
+
+    assert not verify_csrf_token(tampered, "session-one", key)
+    assert not verify_csrf_token(token, "session-two", key)
+    assert not verify_csrf_token("malformed", "session-one", key)
 
 
 def test_token_encryption_roundtrip_and_errors() -> None:
@@ -112,6 +127,18 @@ def test_auth_and_session_settings_defaults_and_production_secure() -> None:
     assert prod_settings.effective_session_cookie_httponly is True
 
 
+def test_cors_origins_accepts_json_list_settings_value() -> None:
+    settings = Settings(
+        CORS_ORIGINS='["https://app.example.test", "http://localhost:5173"]',
+        DATABASE_URL="mysql+pymysql://test_user:***@localhost:3306/test_codevanta",
+    )
+
+    assert settings.CORS_ORIGINS == [
+        "https://app.example.test",
+        "http://localhost:5173",
+    ]
+
+
 def test_cors_origins_accepts_comma_separated_settings_value() -> None:
     settings = Settings(
         CORS_ORIGINS="http://localhost:5173,http://127.0.0.1:5173",
@@ -126,7 +153,18 @@ def test_cors_origins_accepts_comma_separated_settings_value() -> None:
 
 @pytest.mark.parametrize(
     "origins",
-    ["*", "https://app.example.test/path", "ftp://app.example.test", "not-a-url"],
+    [
+        "*",
+        "https://*",
+        "https://*.example.test",
+        "https://user@example.test",
+        "https://example.test:invalid",
+        "https://example.test/path",
+        "https://example.test?",
+        "https://example.test#",
+        "ftp://app.example.test",
+        "not-a-url",
+    ],
 )
 def test_cors_origins_reject_wildcard_and_malformed_values(origins: str) -> None:
     with pytest.raises(ValidationError):

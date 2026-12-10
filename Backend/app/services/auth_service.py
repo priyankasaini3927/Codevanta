@@ -27,6 +27,7 @@ from app.core.security import (
     generate_pkce_pair,
     generate_session_token,
     hash_token,
+    validate_encryption_key,
 )
 from app.models.github_oauth_token import GitHubOAuthToken
 from app.models.oauth_state import OAuthState
@@ -73,6 +74,11 @@ class AuthService:
             )
         ):
             raise OAuthConfigurationError()
+
+        try:
+            validate_encryption_key(self.settings.TOKEN_ENCRYPTION_KEY)
+        except ValueError as exc:
+            raise OAuthConfigurationError() from exc
 
         callback = urlsplit(self.settings.GITHUB_OAUTH_CALLBACK_URL)
         if callback.scheme not in {"http", "https"} or not callback.netloc:
@@ -250,7 +256,10 @@ class AuthService:
         seconds = payload[key]
         if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
             raise OAuthProviderError()
-        return self._now() + timedelta(seconds=seconds)
+        try:
+            return self._now() + timedelta(seconds=seconds)
+        except OverflowError as exc:
+            raise OAuthProviderError() from exc
 
     def _sync_user_and_token(
         self,
@@ -291,12 +300,14 @@ class AuthService:
             refresh_token_encrypted = token.refresh_token_encrypted if token else None
             refresh_token_expires_at = token.refresh_token_expires_at if token else None
             if "refresh_token" in token_payload:
-                refresh_token_encrypted = self._encrypt_optional_token(
+                replacement_refresh_token = self._encrypt_optional_token(
                     token_payload["refresh_token"]
                 )
-                refresh_token_expires_at = self._expiry_from_seconds(
-                    token_payload, "refresh_token_expires_in"
-                )
+                if replacement_refresh_token is not None:
+                    refresh_token_encrypted = replacement_refresh_token
+                    refresh_token_expires_at = self._expiry_from_seconds(
+                        token_payload, "refresh_token_expires_in"
+                    )
 
             values = {
                 "access_token_encrypted": encrypt_token(
@@ -376,12 +387,13 @@ class AuthService:
             update_interval = timedelta(
                 minutes=self.settings.SESSION_ACTIVITY_UPDATE_MINUTES
             )
-            if (
+            should_update_activity = (
                 session.last_used_at is None
                 or session.last_used_at + update_interval <= now
-            ):
+            )
+            if should_update_activity:
                 session.last_used_at = now
-            self.db.commit()
+                self.db.commit()
             return user
         except UnauthorizedError:
             self.db.rollback()

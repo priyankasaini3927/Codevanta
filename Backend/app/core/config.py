@@ -1,4 +1,6 @@
+import ipaddress
 import json
+import re
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -90,16 +92,51 @@ class Settings(BaseSettings):
             normalized = origin.strip()
             if not normalized or normalized == "*":
                 raise ValueError("CORS_ORIGINS must contain explicit origins")
-            parsed = urlsplit(normalized)
+            try:
+                parsed = urlsplit(normalized)
+                hostname = parsed.hostname
+                port = parsed.port
+            except ValueError as exc:
+                raise ValueError("CORS_ORIGINS contains an invalid origin") from exc
+
             if (
-                parsed.scheme not in {"http", "https"}
+                parsed.scheme.lower() not in {"http", "https"}
                 or not parsed.netloc
-                or parsed.username
-                or parsed.password
+                or not hostname
+                or "*" in hostname
+                or any(character.isspace() for character in parsed.netloc)
+                or parsed.username is not None
+                or parsed.password is not None
                 or parsed.query
                 or parsed.fragment
+                or "?" in normalized
+                or "#" in normalized
                 or parsed.path not in {"", "/"}
+                or (parsed.netloc.endswith(":") and port is None)
             ):
+                raise ValueError("CORS_ORIGINS contains an invalid origin")
+
+            try:
+                ipaddress.ip_address(hostname)
+            except ValueError:
+                try:
+                    ascii_hostname = hostname.encode("idna").decode("ascii")
+                except UnicodeError as exc:
+                    raise ValueError("CORS_ORIGINS contains an invalid origin") from exc
+                labels = ascii_hostname.rstrip(".").split(".")
+                if (
+                    not ascii_hostname
+                    or len(ascii_hostname) > 253
+                    or any(
+                        not re.fullmatch(
+                            r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?",
+                            label,
+                        )
+                        for label in labels
+                    )
+                ):
+                    raise ValueError("CORS_ORIGINS contains an invalid origin")
+            if port is not None and not 1 <= port <= 65535:
                 raise ValueError("CORS_ORIGINS contains an invalid origin")
             origins.append(normalized.rstrip("/"))
         return origins

@@ -1,11 +1,14 @@
 from unittest.mock import MagicMock
 
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import OperationalError
 
+from app.api.v1.auth import CSRF_HEADER_NAME
 from app.core.config import Settings
 from app.core.exceptions import ForbiddenError, UnauthorizedError
+from app.core.security import generate_csrf_token, verify_csrf_token
 from app.database.session import get_db
 from app.main import create_app
 
@@ -178,6 +181,82 @@ def test_cors_preflight_and_allowed_origins(client: TestClient) -> None:
     )
     assert disallowed.status_code == 200
     assert "access-control-allow-origin" not in disallowed.headers
+
+
+def test_cookie_authenticated_unsafe_api_requests_verify_signed_csrf_and_origins(
+    app, client: TestClient
+) -> None:
+    encryption_key = Fernet.generate_key().decode("utf-8")
+    app.state.settings = Settings(
+        CORS_ORIGINS=["http://localhost:5173"],
+        TOKEN_ENCRYPTION_KEY=encryption_key,
+        DATABASE_URL="mysql+pymysql://test_user:***@localhost:3306/test_codevanta",
+    )
+
+    @app.post("/api/v1/_test/cookie-write")
+    def _cookie_write():
+        return {"saved": True}
+
+    session_token = "test-session"
+    csrf_token = generate_csrf_token(session_token, encryption_key)
+    client.cookies.set("codevanta_session", session_token)
+    client.cookies.set("codevanta_csrf", csrf_token)
+    url = "/api/v1/_test/cookie-write"
+
+    good = client.post(
+        url,
+        headers={
+            CSRF_HEADER_NAME: csrf_token,
+            "Origin": "http://localhost:5173",
+        },
+    )
+    assert good.status_code == 200
+
+    no_origin_or_referer = client.post(url, headers={CSRF_HEADER_NAME: csrf_token})
+    assert no_origin_or_referer.status_code == 200
+
+    mismatch = client.post(url, headers={CSRF_HEADER_NAME: "different-token"})
+    assert mismatch.status_code == 403
+
+    missing_header = client.post(url)
+    assert missing_header.status_code == 403
+
+    client.cookies.delete("codevanta_csrf")
+    missing_cookie = client.post(url, headers={CSRF_HEADER_NAME: csrf_token})
+    assert missing_cookie.status_code == 403
+    client.cookies.set("codevanta_csrf", csrf_token)
+
+    version, nonce, signature = csrf_token.split(".")
+    bad_signature = f"{version}.{nonce}.{('0' if signature[-1] != '0' else '1')}{signature[:-1]}"
+    client.cookies.set("codevanta_csrf", bad_signature)
+    invalid_signature = client.post(url, headers={CSRF_HEADER_NAME: bad_signature})
+    assert invalid_signature.status_code == 403
+    client.cookies.set("codevanta_csrf", csrf_token)
+
+    other_session_token = generate_csrf_token("different-session", encryption_key)
+    client.cookies.set("codevanta_csrf", other_session_token)
+    session_mismatch = client.post(
+        url, headers={CSRF_HEADER_NAME: other_session_token}
+    )
+    assert session_mismatch.status_code == 403
+    client.cookies.set("codevanta_csrf", csrf_token)
+
+    untrusted_origin = client.post(
+        url,
+        headers={CSRF_HEADER_NAME: csrf_token, "Origin": "https://evil.example"},
+    )
+    assert untrusted_origin.status_code == 403
+
+    untrusted_referer = client.post(
+        url,
+        headers={
+            CSRF_HEADER_NAME: csrf_token,
+            "Referer": "https://evil.example/form",
+        },
+    )
+    assert untrusted_referer.status_code == 403
+
+    assert verify_csrf_token(csrf_token, session_token, encryption_key)
 
 
 def test_custom_create_app_settings_and_prefix() -> None:

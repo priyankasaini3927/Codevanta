@@ -41,18 +41,71 @@ def generate_session_token() -> tuple[str, str]:
     return raw_token, hash_token(raw_token)
 
 
-def generate_csrf_token() -> str:
-    """Generate a random CSRF token."""
-    return secrets.token_urlsafe(32)
+def generate_csrf_token(session_token: str, encryption_key: str) -> str:
+    """Create a random, HMAC-authenticated CSRF token bound to one session."""
+    if not isinstance(session_token, str) or not session_token:
+        raise ValueError("Session token must not be empty.")
+    nonce = secrets.token_urlsafe(32)
+    signature = _csrf_signature(nonce, session_token, encryption_key)
+    return f"v1.{nonce}.{signature}"
+
+
+def verify_csrf_token(token: str, session_token: str, encryption_key: str) -> bool:
+    """Verify token syntax, signature, and binding to the supplied session."""
+    if not isinstance(token, str) or not isinstance(session_token, str) or not session_token:
+        return False
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False
+    version, nonce, signature = parts
+    if (
+        version != "v1"
+        or len(nonce) != 43
+        or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for character in nonce)
+        or len(signature) != 64
+        or any(character not in "0123456789abcdef" for character in signature)
+    ):
+        return False
+    try:
+        expected_signature = _csrf_signature(nonce, session_token, encryption_key)
+    except (TypeError, UnicodeError, ValueError):
+        return False
+    return hmac.compare_digest(signature, expected_signature)
 
 
 def _get_fernet(encryption_key: str) -> Fernet:
-    if not encryption_key:
+    if not isinstance(encryption_key, str) or not encryption_key:
         raise ValueError("Token encryption key is not configured.")
     try:
         return Fernet(encryption_key.encode("utf-8"))
-    except (TypeError, ValueError) as exc:
+    except (AttributeError, TypeError, ValueError) as exc:
         raise ValueError("Invalid token encryption key format.") from exc
+
+
+def validate_encryption_key(encryption_key: str) -> None:
+    """Validate Fernet key format without returning or logging key material."""
+    _get_fernet(encryption_key)
+
+
+def _csrf_signature(nonce: str, session_token: str, encryption_key: str) -> str:
+    validate_encryption_key(encryption_key)
+    try:
+        master_key = base64.urlsafe_b64decode(encryption_key.encode("ascii"))
+    except (AttributeError, UnicodeError, ValueError) as exc:
+        raise ValueError("Invalid token encryption key format.") from exc
+
+    signing_key = hmac.new(
+        master_key,
+        b"Codevanta:derived-key:csrf-signing:v1",
+        hashlib.sha256,
+    ).digest()
+    message = (
+        b"Codevanta:csrf-token:v1\x00"
+        + session_token.encode("utf-8")
+        + b"\x00"
+        + nonce.encode("ascii")
+    )
+    return hmac.new(signing_key, message, hashlib.sha256).hexdigest()
 
 
 def encrypt_token(plaintext: str, encryption_key: str) -> str:

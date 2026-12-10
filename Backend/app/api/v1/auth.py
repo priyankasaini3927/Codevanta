@@ -1,4 +1,5 @@
 import hmac
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -6,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.exceptions import CSRFError
-from app.core.security import generate_csrf_token
+from app.core.security import generate_csrf_token, verify_csrf_token
 from app.database.session import get_db
 from app.schemas.auth import AuthenticatedUser
 from app.schemas.common import APIResponse
@@ -37,7 +38,7 @@ def _set_auth_cookies(response: Response, settings: Settings, session_token: str
     )
     response.set_cookie(
         key=settings.CSRF_COOKIE_NAME,
-        value=generate_csrf_token(),
+        value=generate_csrf_token(session_token, settings.TOKEN_ENCRYPTION_KEY),
         max_age=settings.SESSION_EXPIRE_MINUTES * 60,
         httponly=False,
         secure=settings.effective_session_cookie_secure,
@@ -46,14 +47,71 @@ def _set_auth_cookies(response: Response, settings: Settings, session_token: str
     )
 
 
+def _origin_components(value: str, *, allow_path: bool) -> tuple[str, str, int] | None:
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+
+    scheme = parsed.scheme.lower()
+    if (
+        scheme not in {"http", "https"}
+        or not parsed.netloc
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or any(character.isspace() for character in parsed.netloc)
+        or (parsed.netloc.endswith(":") and port is None)
+        or (not allow_path and parsed.path not in {"", "/"})
+        or (not allow_path and (parsed.query or parsed.fragment))
+        or (not allow_path and ("?" in value or "#" in value))
+    ):
+        return None
+
+    try:
+        normalized_host = hostname.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return scheme, normalized_host, effective_port
+
+
 def validate_csrf_request(request: Request) -> None:
-    """Require a double-submit CSRF token for unsafe cookie-authenticated routes."""
+    """Require matching double-submit tokens and reject untrusted web origins."""
     settings: Settings = request.app.state.settings
+    session_token = request.cookies.get(settings.SESSION_COOKIE_NAME)
     cookie_token = request.cookies.get(settings.CSRF_COOKIE_NAME)
     header_token = request.headers.get(CSRF_HEADER_NAME)
-    if not cookie_token or not header_token:
+
+    trusted_origins = {
+        _origin_components(origin, allow_path=False) for origin in settings.CORS_ORIGINS
+    }
+    origin_header = request.headers.get("Origin")
+    referer_header = request.headers.get("Referer")
+    request_origins: list[tuple[str, str, int]] = []
+
+    if origin_header is not None:
+        origin = _origin_components(origin_header, allow_path=False)
+        if origin is None or origin not in trusted_origins:
+            raise CSRFError()
+        request_origins.append(origin)
+
+    if referer_header is not None:
+        referer_origin = _origin_components(referer_header, allow_path=True)
+        if referer_origin is None or referer_origin not in trusted_origins:
+            raise CSRFError()
+        request_origins.append(referer_origin)
+
+    if len(request_origins) == 2 and request_origins[0] != request_origins[1]:
         raise CSRFError()
-    if not hmac.compare_digest(cookie_token, header_token):
+
+    if not session_token or not cookie_token or not header_token:
+        raise CSRFError()
+    if not hmac.compare_digest(cookie_token.encode("utf-8"), header_token.encode("utf-8")):
+        raise CSRFError()
+    if not verify_csrf_token(header_token, session_token, settings.TOKEN_ENCRYPTION_KEY):
         raise CSRFError()
 
 

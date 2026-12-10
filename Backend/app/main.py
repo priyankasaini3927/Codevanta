@@ -1,8 +1,10 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from app.api.v1.auth import validate_csrf_request
 from app.api.v1.router import api_router
 from app.core.config import Settings, settings
-from app.core.exceptions import register_exception_handlers
+from app.core.exceptions import CSRFError, register_exception_handlers
 from app.core.logging import configure_logging
 from app.schemas.common import APIResponse
 
@@ -23,6 +25,31 @@ def create_app(app_settings: Settings = settings) -> FastAPI:
         openapi_url=None if is_production else "/openapi.json",
     )
     application.state.settings = app_settings
+
+    @application.middleware("http")
+    async def enforce_cookie_csrf(request: Request, call_next):
+        safe_methods = {"GET", "HEAD", "OPTIONS", "TRACE"}
+        api_prefix = app_settings.API_V1_PREFIX.rstrip("/")
+        request_path = request.url.path
+        is_api_request = request_path == api_prefix or request_path.startswith(
+            f"{api_prefix}/"
+        )
+        has_session_cookie = bool(
+            request.cookies.get(app_settings.SESSION_COOKIE_NAME)
+        )
+        if (
+            is_api_request
+            and request.method.upper() not in safe_methods
+            and has_session_cookie
+        ):
+            try:
+                validate_csrf_request(request)
+            except CSRFError as exc:
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content=APIResponse.fail(code=exc.code, message=exc.message).model_dump(),
+                )
+        return await call_next(request)
 
     register_exception_handlers(application)
 
