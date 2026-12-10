@@ -68,6 +68,30 @@ class ForbiddenError(AppException):
     message = "You do not have permission to perform this action."
 
 
+class OAuthStateError(AppException):
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = "oauth_state_invalid"
+    message = "The authorization request is invalid, expired, or has already been used."
+
+
+class OAuthProviderError(AppException):
+    status_code = status.HTTP_502_BAD_GATEWAY
+    code = "oauth_provider_error"
+    message = "GitHub authorization could not be completed."
+
+
+class OAuthConfigurationError(AppException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "oauth_configuration_error"
+    message = "GitHub authorization is not configured."
+
+
+class CSRFError(AppException):
+    status_code = status.HTTP_403_FORBIDDEN
+    code = "csrf_validation_failed"
+    message = "CSRF validation failed."
+
+
 def _error_response(
     *,
     status_code: int,

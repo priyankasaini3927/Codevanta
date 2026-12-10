@@ -1,5 +1,5 @@
 
-from sqlalchemy import String, DateTime, ForeignKey, func
+from sqlalchemy import DateTime, ForeignKey, Index, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -7,6 +7,10 @@ from app.database.base import Base
 
 class OAuthState(Base):
     __tablename__ = "oauth_states"
+
+    __table_args__ = (
+        Index("ix_oauth_states_expires_at", "expires_at"),
+    )
 
     id: Mapped[str] = mapped_column(
         String(36),
@@ -17,6 +21,11 @@ class OAuthState(Base):
         String(255),
         unique=True,
         nullable=False
+    )
+
+    pkce_verifier_encrypted: Mapped[str | None] = mapped_column(
+        String(512),
+        nullable=True
     )
 
     user_id: Mapped[str | None] = mapped_column(

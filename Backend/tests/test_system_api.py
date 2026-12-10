@@ -164,12 +164,13 @@ def test_cors_preflight_and_allowed_origins(client: TestClient) -> None:
         headers={
             "Origin": "http://localhost:5173",
             "Access-Control-Request-Method": "GET",
-            "Access-Control-Request-Headers": "Authorization, Content-Type",
+            "Access-Control-Request-Headers": "Authorization, Content-Type, X-CSRF-Token",
         },
     )
     assert preflight.status_code == 200
     assert preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
-    assert preflight.headers.get("access-control-allow-credentials") != "true"
+    assert preflight.headers.get("access-control-allow-credentials") == "true"
+    assert "x-csrf-token" in preflight.headers.get("access-control-allow-headers", "").lower()
 
     disallowed = client.get(
         "/api/v1/health",

@@ -1,5 +1,7 @@
 from app.models.user import User
 from app.models.oauth_state import OAuthState
+from app.models.github_oauth_token import GitHubOAuthToken
+from app.models.user_session import UserSession
 from app.models.github_installation import GitHubInstallation
 from app.models.user_installation_access import UserInstallationAccess
 from app.models.repository import Repository
