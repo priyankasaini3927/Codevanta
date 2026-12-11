@@ -34,6 +34,15 @@ class InstallationAccessToken:
     expires_at: datetime
 
 
+@dataclass(frozen=True)
+class GitHubInstallationMetadata:
+    """Validated account metadata for one GitHub App installation."""
+
+    installation_id: int
+    account_login: str
+    account_type: str
+
+
 class GitHubAppService:
     """Create GitHub App JWTs and exchange them for installation tokens.
 
@@ -179,6 +188,68 @@ class GitHubAppService:
             raise GitHubAppProviderError() from None
 
         return self._parse_installation_token(payload)
+
+    def get_installation(self, installation_id: int) -> GitHubInstallationMetadata:
+        """Fetch and validate installation metadata using an App JWT.
+
+        Uses App authentication (not an installation token and never an OAuth
+        user token). Raises GitHubAppProviderError on any provider, transport,
+        or payload problem without exposing credentials.
+        """
+        if isinstance(installation_id, bool) or not isinstance(installation_id, int) or installation_id <= 0:
+            raise ValueError("Installation ID must be a positive integer.")
+        base_url = self._api_base_url()
+        app_jwt = self.create_app_jwt()
+        url = f"{base_url}/app/installations/{installation_id}"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {app_jwt}",
+            "X-GitHub-Api-Version": self.settings.GITHUB_API_VERSION,
+            "User-Agent": "Codevanta",
+        }
+        try:
+            with self._http_client_factory() as client:
+                response = client.get(
+                    url,
+                    headers=headers,
+                    timeout=GITHUB_HTTP_TIMEOUT,
+                    follow_redirects=False,
+                )
+                response.raise_for_status()
+                payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "GitHub App installation lookup failed: %s", type(exc).__name__
+            )
+            raise GitHubAppProviderError() from None
+        return self._parse_installation_metadata(payload, installation_id)
+
+    @staticmethod
+    def _parse_installation_metadata(payload: object, installation_id: int) -> GitHubInstallationMetadata:
+        if not isinstance(payload, dict):
+            raise GitHubAppProviderError()
+        remote_id = payload.get("id")
+        account = payload.get("account")
+        if (
+            isinstance(remote_id, bool)
+            or not isinstance(remote_id, int)
+            or remote_id != installation_id
+            or not isinstance(account, dict)
+            or payload.get("suspended_at") is not None
+        ):
+            raise GitHubAppProviderError()
+        login = account.get("login")
+        account_type = account.get("type")
+        if (
+            not isinstance(login, str) or not login.strip() or login != login.strip()
+            or not isinstance(account_type, str) or not account_type.strip() or account_type != account_type.strip()
+        ):
+            raise GitHubAppProviderError()
+        return GitHubInstallationMetadata(
+            installation_id=installation_id,
+            account_login=login,
+            account_type=account_type,
+        )
 
     @staticmethod
     def _parse_installation_token(payload: object) -> InstallationAccessToken:

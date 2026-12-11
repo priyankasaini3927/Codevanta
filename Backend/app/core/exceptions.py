@@ -98,6 +98,12 @@ class GitHubAppProviderError(AppException):
     message = "GitHub App authorization could not be completed."
 
 
+class InstallationSetupError(AppException):
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = "installation_setup_invalid"
+    message = "The GitHub App installation setup request is invalid, expired, or has already been used."
+
+
 class CSRFError(AppException):
     status_code = status.HTTP_403_FORBIDDEN
     code = "csrf_validation_failed"

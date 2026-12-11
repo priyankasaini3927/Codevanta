@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     GITHUB_OAUTH_SCOPE: str = "read:user"
     OAUTH_STATE_EXPIRE_MINUTES: int = 10
     GITHUB_SETUP_URL: str = "http://localhost:8000/api/v1/installations/github/setup"
+    GITHUB_INSTALLATION_SETUP_STATE_EXPIRE_MINUTES: int = 10
 
     # Encryption & Session Cookies
     TOKEN_ENCRYPTION_KEY: str = ""
@@ -157,6 +158,8 @@ class Settings(BaseSettings):
             raise ValueError("SESSION_ACTIVITY_UPDATE_MINUTES must be positive")
         if self.GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS < 0:
             raise ValueError("GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS must not be negative")
+        if self.GITHUB_INSTALLATION_SETUP_STATE_EXPIRE_MINUTES <= 0:
+            raise ValueError("GITHUB_INSTALLATION_SETUP_STATE_EXPIRE_MINUTES must be positive")
         return self
 
     model_config = SettingsConfigDict(
