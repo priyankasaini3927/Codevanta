@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     # GitHub App & User Authorization
     GITHUB_APP_ID: str = ""
     GITHUB_APP_SLUG: str = ""
+    GITHUB_APP_PRIVATE_KEY_PATH: str = ""
+    GITHUB_APP_WEBHOOK_SECRET: str = ""
+    GITHUB_API_BASE_URL: str = "https://api.github.com"
+    GITHUB_API_VERSION: str = "2022-11-28"
     GITHUB_CLIENT_ID: str = ""
     GITHUB_CLIENT_SECRET: str = ""
     GITHUB_OAUTH_CALLBACK_URL: str = "http://localhost:8000/api/v1/auth/github/callback"

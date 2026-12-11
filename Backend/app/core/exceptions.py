@@ -86,6 +86,18 @@ class OAuthConfigurationError(AppException):
     message = "GitHub authorization is not configured."
 
 
+class GitHubAppConfigurationError(AppException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "github_app_configuration_error"
+    message = "GitHub App authentication is not configured."
+
+
+class GitHubAppProviderError(AppException):
+    status_code = status.HTTP_502_BAD_GATEWAY
+    code = "github_app_provider_error"
+    message = "GitHub App authorization could not be completed."
+
+
 class CSRFError(AppException):
     status_code = status.HTTP_403_FORBIDDEN
     code = "csrf_validation_failed"
