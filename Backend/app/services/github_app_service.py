@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
@@ -108,6 +109,10 @@ class GitHubAppService:
     def _base64url(value: bytes) -> str:
         return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
+    def get_api_base_url(self) -> str:
+        """Return the validated GitHub API base URL (no credentials/query)."""
+        return self._api_base_url()
+
     def _api_base_url(self) -> str:
         base_url = self.settings.GITHUB_API_BASE_URL
         if not isinstance(base_url, str) or not base_url:
@@ -198,3 +203,65 @@ class GitHubAppService:
         if expires_at <= datetime.now(UTC):
             raise GitHubAppProviderError()
         return InstallationAccessToken(access_token=access_token, expires_at=expires_at)
+
+
+class InstallationTokenCache:
+    """Thread-safe in-memory cache of installation access tokens.
+
+    Tokens are held only in this process's memory, never persisted. A token
+    is reused only while it remains valid beyond the refresh safety window;
+    otherwise it is exchanged again. Concurrent requests for the same
+    installation share a single exchange (single-flight). Failed exchanges
+    are never cached and never fall back to a stale token.
+    """
+
+    def __init__(
+        self,
+        token_service: GitHubAppService,
+        refresh_skew_seconds: int = 300,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        if isinstance(refresh_skew_seconds, bool) or not isinstance(refresh_skew_seconds, int) or refresh_skew_seconds < 0:
+            raise ValueError("refresh_skew_seconds must be a non-negative integer.")
+        self._token_service = token_service
+        self._refresh_skew = timedelta(seconds=refresh_skew_seconds)
+        self._now_fn = now_fn or (lambda: datetime.now(UTC))
+        self._tokens: dict[int, InstallationAccessToken] = {}
+        self._locks: dict[int, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+
+    def get_token(self, installation_id: int) -> InstallationAccessToken:
+        if isinstance(installation_id, bool) or not isinstance(installation_id, int) or installation_id <= 0:
+            raise ValueError("Installation ID must be a positive integer.")
+        cached = self._valid_cached_token(installation_id)
+        if cached is not None:
+            return cached
+        with self._lock_for(installation_id):
+            cached = self._valid_cached_token(installation_id)
+            if cached is not None:
+                return cached
+            # Drop any stale entry before exchanging; a failed exchange
+            # therefore cannot resurrect it.
+            self._tokens.pop(installation_id, None)
+            fresh = self._token_service.create_installation_token(installation_id)
+            if fresh.expires_at <= self._now_fn():
+                raise GitHubAppProviderError()
+            self._tokens[installation_id] = fresh
+            return fresh
+
+    def __call__(self, installation_id: int) -> InstallationAccessToken:
+        return self.get_token(installation_id)
+
+    def _valid_cached_token(self, installation_id: int) -> InstallationAccessToken | None:
+        cached = self._tokens.get(installation_id)
+        if cached is not None and cached.expires_at - self._refresh_skew > self._now_fn():
+            return cached
+        return None
+
+    def _lock_for(self, installation_id: int) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._locks.get(installation_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._locks[installation_id] = lock
+            return lock

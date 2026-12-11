@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     GITHUB_APP_WEBHOOK_SECRET: str = ""
     GITHUB_API_BASE_URL: str = "https://api.github.com"
     GITHUB_API_VERSION: str = "2022-11-28"
+    GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS: int = 300
     GITHUB_CLIENT_ID: str = ""
     GITHUB_CLIENT_SECRET: str = ""
     GITHUB_OAUTH_CALLBACK_URL: str = "http://localhost:8000/api/v1/auth/github/callback"
@@ -154,6 +155,8 @@ class Settings(BaseSettings):
             raise ValueError("SameSite=None requires Secure session cookies")
         if self.SESSION_ACTIVITY_UPDATE_MINUTES <= 0:
             raise ValueError("SESSION_ACTIVITY_UPDATE_MINUTES must be positive")
+        if self.GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS < 0:
+            raise ValueError("GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS must not be negative")
         return self
 
     model_config = SettingsConfigDict(
