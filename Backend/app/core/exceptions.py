@@ -104,6 +104,24 @@ class InstallationSetupError(AppException):
     message = "The GitHub App installation setup request is invalid, expired, or has already been used."
 
 
+class WebhookConfigurationError(AppException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "github_webhook_configuration_error"
+    message = "GitHub webhooks are not configured."
+
+
+class WebhookSignatureError(AppException):
+    status_code = status.HTTP_401_UNAUTHORIZED
+    code = "webhook_signature_invalid"
+    message = "GitHub webhook signature verification failed."
+
+
+class WebhookValidationError(AppException):
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = "webhook_validation_failed"
+    message = "GitHub webhook payload is invalid."
+
+
 class CSRFError(AppException):
     status_code = status.HTTP_403_FORBIDDEN
     code = "csrf_validation_failed"

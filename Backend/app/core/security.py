@@ -73,6 +73,23 @@ def verify_csrf_token(token: str, session_token: str, encryption_key: str) -> bo
     return hmac.compare_digest(signature, expected_signature)
 
 
+def verify_github_webhook_signature(body: bytes, signature_header: str, secret: str) -> bool:
+    """Verify a GitHub X-Hub-Signature-256 header over the exact raw body.
+
+    Constant-time comparison; malformed headers or a missing secret fail
+    closed. Neither the secret nor the expected signature is exposed.
+    """
+    if not isinstance(body, (bytes, bytearray)) or not secret or not isinstance(secret, str):
+        return False
+    if not isinstance(signature_header, str) or not signature_header.startswith("sha256="):
+        return False
+    provided = signature_header[len("sha256="):]
+    if len(provided) != 64 or any(c not in "0123456789abcdefABCDEF" for c in provided):
+        return False
+    expected = hmac.new(secret.encode("utf-8"), bytes(body), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, provided.lower())
+
+
 def _get_fernet(encryption_key: str) -> Fernet:
     if not isinstance(encryption_key, str) or not encryption_key:
         raise ValueError("Token encryption key is not configured.")
