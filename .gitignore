@@ -24,3 +24,7 @@ htmlcov/
 # OS
 .DS_Store
 Thumbs.db
+
+# Private credentials
+*.pem
+secrets/
