@@ -7,6 +7,7 @@ from app.core.config import Settings, settings
 from app.core.exceptions import CSRFError, register_exception_handlers
 from app.core.logging import configure_logging
 from app.schemas.common import APIResponse
+from app.services.github_api_client import GitHubApiClient
 
 
 def create_app(app_settings: Settings = settings) -> FastAPI:
@@ -25,6 +26,8 @@ def create_app(app_settings: Settings = settings) -> FastAPI:
         openapi_url=None if is_production else "/openapi.json",
     )
     application.state.settings = app_settings
+    # One shared client (and InstallationTokenCache) for the process lifetime.
+    application.state.github_api_client = GitHubApiClient(app_settings)
 
     @application.middleware("http")
     async def enforce_cookie_csrf(request: Request, call_next):

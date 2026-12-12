@@ -81,12 +81,21 @@ class GitHubApiClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        items_key: str | None = None,
     ) -> list[Any]:
+        """Fetch every page of a GitHub list endpoint.
+
+        When ``items_key`` is omitted the response body must be a JSON array
+        (existing callers). When ``items_key`` is set the body must be an
+        envelope object containing that key plus a consistent ``total_count``;
+        the final collected length must match ``total_count``.
+        """
         token = self._token_for(installation_id)
         url: httpx.URL | None = self._resolve_url(path, params=params)
         items: list[Any] = []
         visited: set[str] = set()
         pages = 0
+        expected_total: int | None = None
         while url is not None:
             if str(url) in visited:
                 raise GitHubAppProviderError()
@@ -96,11 +105,36 @@ class GitHubApiClient:
                 raise GitHubAppProviderError()
             response = self._send(token, "GET", url)
             payload = self._json_body(response)
-            if not isinstance(payload, list):
-                raise GitHubAppProviderError()
-            items.extend(payload)
+            if items_key is None:
+                if not isinstance(payload, list):
+                    raise GitHubAppProviderError()
+                items.extend(payload)
+            else:
+                page_items, page_total = self._extract_paginated_envelope(payload, items_key)
+                if expected_total is None:
+                    expected_total = page_total
+                elif page_total != expected_total:
+                    raise GitHubAppProviderError()
+                items.extend(page_items)
             url = self._next_page_url(response.headers.get("Link"))
+        if items_key is not None:
+            if expected_total is None or len(items) != expected_total:
+                raise GitHubAppProviderError()
         return items
+
+    @staticmethod
+    def _extract_paginated_envelope(payload: Any, items_key: str) -> tuple[list[Any], int]:
+        if not isinstance(items_key, str) or not items_key:
+            raise GitHubAppProviderError()
+        if not isinstance(payload, dict):
+            raise GitHubAppProviderError()
+        total_count = payload.get("total_count")
+        if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count < 0:
+            raise GitHubAppProviderError()
+        page_items = payload.get(items_key)
+        if not isinstance(page_items, list):
+            raise GitHubAppProviderError()
+        return page_items, total_count
 
     # --- internals ---
 

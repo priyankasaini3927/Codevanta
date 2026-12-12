@@ -11,6 +11,10 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.core.exceptions import WebhookValidationError
 from app.core.logging import get_logger
+from app.core.repository_metadata import (
+    InvalidRepositoryMetadataError,
+    parse_github_repository,
+)
 from app.models.audit_log import AuditLog
 from app.models.github_installation import GitHubInstallation
 from app.models.job import Job
@@ -217,8 +221,11 @@ class GitHubWebhookService:
         removed = payload.get("repositories_removed")
         if not isinstance(added, list) or not isinstance(removed, list):
             raise WebhookValidationError()
-        parsed_added = [self._parse_repository(item) for item in added]
-        parsed_removed_ids = [self._parse_repository(item)["id"] for item in removed]
+        # Validate the full payload before any catalog mutation.
+        parsed_added = self._parse_repository_list(added, reject_duplicate_ids=True)
+        parsed_removed_ids = [
+            repo["id"] for repo in self._parse_repository_list(removed, reject_duplicate_ids=False)
+        ]
         if installation is None:
             # Webhooks never grant ownership; nothing to apply yet.
             return
@@ -283,26 +290,27 @@ class GitHubWebhookService:
             raise WebhookValidationError()
         return data, login, account_type
 
+    @classmethod
+    def _parse_repository_list(
+        cls,
+        items: list,
+        *,
+        reject_duplicate_ids: bool,
+    ) -> list[dict]:
+        parsed: list[dict] = []
+        seen_ids: set[int] = set()
+        for item in items:
+            repo = cls._parse_repository(item)
+            repo_id = repo["id"]
+            if reject_duplicate_ids and repo_id in seen_ids:
+                raise WebhookValidationError()
+            seen_ids.add(repo_id)
+            parsed.append(repo)
+        return parsed
+
     @staticmethod
     def _parse_repository(item: object) -> dict:
-        if not isinstance(item, dict):
-            raise WebhookValidationError()
-        repo_id = item.get("id")
-        name = item.get("name")
-        full_name = item.get("full_name")
-        html_url = item.get("html_url")
-        default_branch = item.get("default_branch")
-        language = item.get("language")
-        if (
-            isinstance(repo_id, bool) or not isinstance(repo_id, int) or repo_id <= 0
-            or not isinstance(name, str) or not name.strip() or len(name) > 255
-            or not isinstance(full_name, str) or not full_name.strip() or len(full_name) > 512
-            or not isinstance(html_url, str) or not html_url.strip() or len(html_url) > 2048
-            or (default_branch is not None and (not isinstance(default_branch, str) or len(default_branch) > 255))
-            or (language is not None and (not isinstance(language, str) or len(language) > 100))
-        ):
-            raise WebhookValidationError()
-        return {
-            "id": repo_id, "name": name, "full_name": full_name,
-            "html_url": html_url, "default_branch": default_branch, "language": language,
-        }
+        try:
+            return parse_github_repository(item)
+        except InvalidRepositoryMetadataError:
+            raise WebhookValidationError() from None

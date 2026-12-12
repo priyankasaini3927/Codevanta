@@ -274,6 +274,10 @@ def test_malformed_installation_payloads_rejected(hook_db, payload) -> None:
     {"id": 5009, "name": "x", "full_name": "o/x", "html_url": ""},
     {"id": 5009, "name": "x" * 300, "full_name": "o/x", "html_url": "https://github.com/o/x"},
     {"id": 5009, "name": "x", "full_name": "o/x", "html_url": "https://github.com/o/x", "language": 42},
+    {"id": 5009, "name": "x", "full_name": "o/x", "html_url": "javascript:alert(1)"},
+    {"id": 5009, "name": "x", "full_name": "o/x", "html_url": "http://github.com/o/x"},
+    {"id": 5009, "name": "x", "full_name": "o/x", "html_url": "https://user:pass@github.com/o/x"},
+    {"id": 5009, "name": "x", "full_name": "o/x", "html_url": "https://invalid hostname.com/o/x"},
 ])
 def test_malformed_repository_payloads_rejected(hook_db, bad_repo) -> None:
     seed_installation(hook_db, with_repo=False)
@@ -284,6 +288,41 @@ def test_malformed_repository_payloads_rejected(hook_db, bad_repo) -> None:
             "repositories_added": [bad_repo],
             "repositories_removed": [],
         })
+    assert hook_db.scalars(select(Repository)).all() == []
+
+
+def test_webhook_rejects_duplicate_repositories_added_without_partial_mutation(hook_db) -> None:
+    seed_installation(hook_db, with_repo=False)
+    with pytest.raises(WebhookValidationError):
+        make_service(hook_db).process("installation_repositories", DELIVERY, {
+            "action": "added",
+            "installation": {"id": 777},
+            "repositories_added": [repo_payload(5002, "one"), repo_payload(5002, "dup")],
+            "repositories_removed": [],
+        })
+    assert hook_db.scalars(select(Repository)).all() == []
+    assert hook_db.scalars(select(Job)).all() == []
+
+
+def test_webhook_accepts_github_enterprise_repository_html_url(hook_db) -> None:
+    seed_installation(hook_db, with_repo=False)
+    payload = {
+        "action": "added",
+        "installation": {"id": 777},
+        "repositories_added": [{
+            "id": 5002,
+            "name": "enterprise",
+            "full_name": "octo/enterprise",
+            "html_url": "https://github.example.corp/octo/enterprise",
+            "default_branch": "main",
+            "language": "Go",
+        }],
+        "repositories_removed": [],
+    }
+    assert make_service(hook_db).process("installation_repositories", DELIVERY, payload) == "processed"
+    repo = hook_db.scalar(select(Repository).where(Repository.github_repo_id == 5002))
+    assert repo is not None
+    assert repo.repo_url == "https://github.example.corp/octo/enterprise"
 
 
 @pytest.mark.parametrize("bad_delivery", ["", "has space", "x" * 300])
