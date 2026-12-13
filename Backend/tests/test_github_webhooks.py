@@ -31,6 +31,7 @@ from app.models.user import User
 from app.models.user_installation_access import UserInstallationAccess
 import app.services.github_webhook_service as webhook_module
 from app.services.github_webhook_service import GitHubWebhookService
+from app.services.installation_service import installation_claim_key
 
 SECRET = "test-webhook-secret"
 DELIVERY = "11111111-2222-3333-4444-555555555555"
@@ -159,20 +160,55 @@ def test_installation_updated_refreshes_account_metadata(hook_db) -> None:
 
 
 def test_installation_suspended_deactivates_repositories_but_keeps_access(hook_db) -> None:
-    seed_installation(hook_db)
-    make_service(hook_db).process("installation", DELIVERY, installation_payload("suspend"))
+    _, installation = seed_installation(hook_db)
+
+    make_service(hook_db).process(
+        "installation",
+        DELIVERY,
+        installation_payload("suspend"),
+    )
+
+    hook_db.refresh(installation)
     repo = hook_db.scalar(select(Repository))
+
     assert repo.is_active is False
     assert len(hook_db.scalars(select(UserInstallationAccess)).all()) == 1
-    assert hook_db.scalar(select(GitHubInstallation)) is not None
 
+    assert installation.suspended_at is not None
+    assert installation.deleted_at is None
+    assert installation.lifecycle_version == 1
 
 def test_installation_deleted_deactivates_and_removes_access_preserving_history(hook_db) -> None:
     seed_installation(hook_db)
+    hook_db.add(
+        Job(
+            id="ownership-claim",
+            job_type="github_installation_claim",
+            payload={"installation_id": 777},
+            status="completed",
+            available_at=datetime.now(UTC).replace(tzinfo=None),
+            idempotency_key=installation_claim_key(777),
+        )
+    )
+    hook_db.commit()
+
     make_service(hook_db).process("installation", DELIVERY, installation_payload("deleted"))
+
     assert hook_db.scalar(select(GitHubInstallation)) is not None
+
+    installation = hook_db.scalar(select(GitHubInstallation))
+    assert installation.deleted_at is not None
+    assert installation.suspended_at is None
+    assert installation.lifecycle_version == 1
+
     assert hook_db.scalar(select(Repository)).is_active is False
     assert hook_db.scalars(select(UserInstallationAccess)).all() == []
+    assert (
+        hook_db.scalar(
+            select(Job).where(Job.idempotency_key == installation_claim_key(777))
+        )
+        is None
+    )
 
     audits = hook_db.scalars(select(AuditLog)).all()
     assert len(audits) == 1
@@ -191,6 +227,172 @@ def test_installation_deleted_deactivates_and_removes_access_preserving_history(
         "access_id": "local-access",
     }
 
+
+def test_installation_deleted_after_suspension_clears_suspension(
+    hook_db,
+) -> None:
+    _, installation = seed_installation(hook_db)
+    service = make_service(hook_db)
+
+    service.process(
+        "installation",
+        "delivery-suspend-then-delete",
+        installation_payload("suspend"),
+    )
+
+    hook_db.refresh(installation)
+    assert installation.suspended_at is not None
+    assert installation.lifecycle_version == 1
+
+    service.process(
+        "installation",
+        "delivery-delete-after-suspend",
+        installation_payload("deleted"),
+    )
+
+    hook_db.refresh(installation)
+
+    assert installation.deleted_at is not None
+    assert installation.suspended_at is None
+    assert installation.lifecycle_version == 2
+    assert hook_db.scalars(select(UserInstallationAccess)).all() == []
+    assert hook_db.scalar(select(Repository)).is_active is False
+
+
+def test_repeated_deletion_with_new_delivery_bumps_lifecycle_version(
+    hook_db,
+) -> None:
+    _, installation = seed_installation(hook_db)
+    service = make_service(hook_db)
+
+    assert (
+        service.process(
+            "installation",
+            "delivery-delete-first",
+            installation_payload("deleted"),
+        )
+        == "processed"
+    )
+    hook_db.refresh(installation)
+    assert installation.deleted_at is not None
+    assert installation.lifecycle_version == 1
+
+    assert (
+        service.process(
+            "installation",
+            "delivery-delete-second",
+            installation_payload("deleted"),
+        )
+        == "processed"
+    )
+    hook_db.refresh(installation)
+    assert installation.deleted_at is not None
+    assert installation.lifecycle_version == 2
+    assert hook_db.scalars(select(UserInstallationAccess)).all() == []
+
+
+def test_repeated_deletion_with_same_delivery_is_idempotent(hook_db) -> None:
+    _, installation = seed_installation(hook_db)
+    service = make_service(hook_db)
+
+    assert (
+        service.process("installation", DELIVERY, installation_payload("deleted"))
+        == "processed"
+    )
+    hook_db.refresh(installation)
+    version = installation.lifecycle_version
+
+    assert (
+        service.process("installation", DELIVERY, installation_payload("deleted"))
+        == "duplicate"
+    )
+    hook_db.refresh(installation)
+    assert installation.lifecycle_version == version
+
+
+@pytest.mark.parametrize(
+    "action",
+    ["created", "updated", "new_permissions_accepted", "unsuspend"],
+)
+def test_metadata_events_do_not_revive_deleted_tombstone(hook_db, action) -> None:
+    seed_installation(hook_db, with_access=False, with_repo=False)
+    service = make_service(hook_db)
+
+    service.process(
+        "installation",
+        "delivery-delete-before-metadata",
+        installation_payload("deleted"),
+    )
+    installation = hook_db.scalar(select(GitHubInstallation))
+    deleted_at = installation.deleted_at
+    version = installation.lifecycle_version
+    assert deleted_at is not None
+
+    service.process(
+        "installation",
+        f"delivery-metadata-after-delete-{action}",
+        installation_payload(action),
+    )
+    hook_db.refresh(installation)
+    assert installation.deleted_at == deleted_at
+    assert installation.lifecycle_version == version
+    assert hook_db.scalars(select(UserInstallationAccess)).all() == []
+
+
+def test_installation_deleted_ownerless_releases_claim_without_audit(hook_db) -> None:
+    seed_installation(hook_db, with_access=False, with_repo=False)
+    hook_db.add(
+        Job(
+            id="ownership-claim",
+            job_type="github_installation_claim",
+            payload={"installation_id": 777},
+            status="completed",
+            available_at=datetime.now(UTC).replace(tzinfo=None),
+            idempotency_key=installation_claim_key(777),
+        )
+    )
+    hook_db.commit()
+
+    outcome = make_service(hook_db).process(
+        "installation", DELIVERY, installation_payload("deleted")
+    )
+
+    assert outcome == "processed"
+    assert hook_db.scalar(select(GitHubInstallation)) is not None
+    assert hook_db.scalars(select(UserInstallationAccess)).all() == []
+    assert hook_db.scalars(select(AuditLog)).all() == []
+    assert (
+        hook_db.scalar(
+            select(Job).where(Job.idempotency_key == installation_claim_key(777))
+        )
+        is None
+    )
+
+def test_installation_unsuspended_clears_state_without_reactivating_repositories(hook_db) -> None:
+    _, installation = seed_installation(hook_db)
+    service = make_service(hook_db)
+
+    service.process(
+        "installation",
+        DELIVERY,
+        installation_payload("suspend"),
+    )
+
+    service.process(
+        "installation",
+        str(uuid.uuid4()),
+        installation_payload("unsuspend"),
+    )
+
+    hook_db.refresh(installation)
+    repo = hook_db.scalar(select(Repository))
+
+    assert installation.suspended_at is None
+    assert installation.deleted_at is None
+    assert installation.lifecycle_version == 2
+
+    assert repo.is_active is False
+    assert len(hook_db.scalars(select(UserInstallationAccess)).all()) == 1
 
 def test_repositories_added_upserts_active_and_removed_deactivates(hook_db) -> None:
     seed_installation(hook_db)
@@ -223,6 +425,64 @@ def test_repository_readded_reactivates(hook_db) -> None:
         "repositories_removed": [],
     })
     assert hook_db.scalar(select(Repository).where(Repository.github_repo_id == 5001)).is_active is True
+
+
+def test_delayed_repository_added_after_suspension_is_ignored(hook_db) -> None:
+    seed_installation(hook_db, with_repo=False)
+    service = make_service(hook_db)
+    service.process(
+        "installation",
+        "delivery-suspend-before-repo-add",
+        installation_payload("suspend"),
+    )
+
+    payload = {
+        "action": "added",
+        "installation": {"id": 777},
+        "repositories_added": [repo_payload(5002, "late-repo")],
+        "repositories_removed": [],
+    }
+    assert (
+        service.process(
+            "installation_repositories",
+            "delivery-repo-add-after-suspend",
+            payload,
+        )
+        == "processed"
+    )
+    assert hook_db.scalars(select(Repository)).all() == []
+
+
+def test_delayed_repository_added_after_deletion_is_ignored(hook_db) -> None:
+    seed_installation(hook_db)
+    service = make_service(hook_db)
+    service.process(
+        "installation",
+        "delivery-delete-before-repo-add",
+        installation_payload("deleted"),
+    )
+
+    payload = {
+        "action": "added",
+        "installation": {"id": 777},
+        "repositories_added": [
+            repo_payload(5001, "demo"),
+            repo_payload(5002, "late-repo"),
+        ],
+        "repositories_removed": [],
+    }
+    assert (
+        service.process(
+            "installation_repositories",
+            "delivery-repo-add-after-delete",
+            payload,
+        )
+        == "processed"
+    )
+
+    repos = {repo.github_repo_id: repo for repo in hook_db.scalars(select(Repository)).all()}
+    assert repos[5001].is_active is False
+    assert 5002 not in repos
 
 
 def test_unknown_installation_event_is_acknowledged_noop(hook_db) -> None:

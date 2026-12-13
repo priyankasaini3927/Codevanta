@@ -104,6 +104,10 @@ class InstallationSetupError(AppException):
     message = "The GitHub App installation setup request is invalid, expired, or has already been used."
 
 
+class GitHubInstallationSuspendedError(InstallationSetupError):
+    """Provider reports the installation as suspended; setup must fail closed."""
+
+
 class WebhookConfigurationError(AppException):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     code = "github_webhook_configuration_error"

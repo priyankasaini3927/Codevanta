@@ -170,6 +170,7 @@ def test_successful_login_creates_then_updates_user_token_and_session(
                     "token_type": "bearer",
                     "scope": "read:user",
                     "expires_in": 3600,
+                    "refresh_token_expires_in": 15897600,
                 },
             )
         return httpx.Response(200, json=profile)
@@ -286,14 +287,148 @@ def test_invalid_fernet_key_fails_oauth_before_database_work(
 
 
 @pytest.mark.parametrize(
+    "token_type",
+    ["bearer", "Bearer", "BEARER"],
+)
+def test_token_payload_accepts_empty_scope_and_bearer_case_variants(
+    auth_db: Session, auth_settings: Settings, token_type: str
+) -> None:
+    def valid(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "valid",
+                "token_type": token_type,
+                "scope": "",
+            },
+        )
+
+    make_service(auth_db, auth_settings, valid)._exchange_code(
+        "test-code", "test-verifier"
+    )
+
+
+def test_successful_login_persists_empty_scope(
+    auth_db: Session, auth_settings: Settings
+) -> None:
+    def github(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/login/oauth/access_token":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "empty-scope-token",
+                    "token_type": "bearer",
+                    "scope": "",
+                    "expires_in": 3600,
+                },
+            )
+        return httpx.Response(200, json={"id": 77, "login": "empty-scope"})
+
+    service = make_service(auth_db, auth_settings, github)
+    raw_state, _ = create_state(service)
+    user, _ = service.complete_github_login("test-code", raw_state)
+
+    token = auth_db.scalar(
+        select(GitHubOAuthToken).where(GitHubOAuthToken.user_id == user.id)
+    )
+    assert token is not None
+    assert token.scope == ""
+
+
+def test_login_persists_complete_rotatable_token_payload(
+    auth_db: Session, auth_settings: Settings
+) -> None:
+    def github(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/login/oauth/access_token":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "rotatable-access",
+                    "token_type": "bearer",
+                    "scope": "read:user",
+                    "expires_in": 28800,
+                    "refresh_token": "rotatable-refresh",
+                    "refresh_token_expires_in": 15897600,
+                },
+            )
+        return httpx.Response(200, json={"id": 78, "login": "rotatable"})
+
+    service = make_service(auth_db, auth_settings, github)
+    raw_state, _ = create_state(service)
+    user, _ = service.complete_github_login("test-code", raw_state)
+
+    token = auth_db.scalar(
+        select(GitHubOAuthToken).where(GitHubOAuthToken.user_id == user.id)
+    )
+    assert token is not None
+    assert decrypt_token(
+        token.access_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY
+    ) == "rotatable-access"
+    assert decrypt_token(
+        token.refresh_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY
+    ) == "rotatable-refresh"
+    assert token.expires_at is not None
+    assert token.refresh_token_expires_at is not None
+
+
+@pytest.mark.parametrize(
     "token_payload",
     [
         {},
-        {"access_token": ""},
-        {"access_token": "valid", "expires_in": True},
-        {"access_token": "valid", "expires_in": 10**100},
-        {"access_token": "valid", "refresh_token": ""},
-        {"access_token": "valid", "refresh_token_expires_in": 3600},
+        {"token_type": "bearer"},
+        {"access_token": "", "token_type": "bearer"},
+        {"access_token": "  ", "token_type": "bearer"},
+        {"access_token": " valid ", "token_type": "bearer"},
+        {"access_token": "valid"},
+        {"access_token": "valid", "token_type": ""},
+        {"access_token": "valid", "token_type": "token"},
+        {"access_token": "valid", "token_type": "bearer "},
+        {"access_token": "valid", "token_type": 123},
+        {"access_token": "valid", "token_type": True},
+        {"access_token": "valid", "token_type": "bearer", "scope": 123},
+        {"access_token": "valid", "token_type": "bearer", "scope": None},
+        {"access_token": "valid", "token_type": "bearer", "scope": ["read:user"]},
+        {"access_token": "valid", "token_type": "bearer", "expires_in": True},
+        {"access_token": "valid", "token_type": "bearer", "expires_in": 0},
+        {"access_token": "valid", "token_type": "bearer", "expires_in": -1},
+        {"access_token": "valid", "token_type": "bearer", "expires_in": "3600"},
+        {"access_token": "valid", "token_type": "bearer", "expires_in": 10**100},
+        {"access_token": "valid", "token_type": "bearer", "refresh_token": ""},
+        {"access_token": "valid", "token_type": "bearer", "refresh_token": "   "},
+        {"access_token": "valid", "token_type": "bearer", "refresh_token": " refresh "},
+        {"access_token": "valid", "token_type": "bearer", "refresh_token": 123},
+        {"access_token": "valid", "token_type": "bearer", "refresh_token": "refresh"},
+        {
+            "access_token": "valid",
+            "token_type": "bearer",
+            "refresh_token": "refresh",
+            "expires_in": 3600,
+        },
+        {
+            "access_token": "valid",
+            "token_type": "bearer",
+            "refresh_token": "refresh",
+            "refresh_token_expires_in": 3600,
+        },
+        {"access_token": "valid", "token_type": "bearer", "refresh_token_expires_in": 3600},
+        {
+            "access_token": "valid",
+            "token_type": "bearer",
+            "refresh_token": "refresh",
+            "refresh_token_expires_in": 0,
+        },
+        {
+            "access_token": "valid",
+            "token_type": "bearer",
+            "refresh_token": "refresh",
+            "refresh_token_expires_in": True,
+        },
+        {
+            "access_token": "valid",
+            "token_type": "bearer",
+            "refresh_token": "refresh",
+            "refresh_token_expires_in": 10**100,
+        },
     ],
 )
 def test_malformed_token_payloads_are_provider_errors(

@@ -225,23 +225,43 @@ class AuthService:
             raise OAuthProviderError()
 
         access_token = payload.get("access_token")
-        if not isinstance(access_token, str) or not access_token.strip():
-            raise OAuthProviderError()
-
-        for key in ("token_type", "scope"):
-            if key in payload and (
-                not isinstance(payload[key], str) or not payload[key].strip()
-            ):
-                raise OAuthProviderError()
-
-        self._expiry_from_seconds(payload, "expires_in")
-        refresh_token_present = "refresh_token" in payload
-        if refresh_token_present and (
-            not isinstance(payload["refresh_token"], str)
-            or not payload["refresh_token"].strip()
+        if (
+            not isinstance(access_token, str)
+            or not access_token.strip()
+            or access_token != access_token.strip()
         ):
             raise OAuthProviderError()
-        if "refresh_token_expires_in" in payload and not refresh_token_present:
+
+        # GitHub always identifies user access tokens as ``bearer``. Accept
+        # case variants but reject missing, empty, or non-bearer token types.
+        token_type = payload.get("token_type")
+        if (
+            not isinstance(token_type, str)
+            or not token_type
+            or token_type.lower() != "bearer"
+        ):
+            raise OAuthProviderError()
+
+        # ``scope`` may legitimately be an empty string when the app's user
+        # authorization grants no scopes. Only non-string values are invalid.
+        if "scope" in payload and not isinstance(payload["scope"], str):
+            raise OAuthProviderError()
+
+        expires_at = self._expiry_from_seconds(payload, "expires_in")
+        refresh_token_present = "refresh_token" in payload
+        if refresh_token_present:
+            refresh_token = payload["refresh_token"]
+            if (
+                not isinstance(refresh_token, str)
+                or not refresh_token.strip()
+                or refresh_token != refresh_token.strip()
+            ):
+                raise OAuthProviderError()
+            # A rotatable refresh token is only usable when both expiries are
+            # present, matching GitHubUserService._parse_refresh_payload().
+            if expires_at is None or "refresh_token_expires_in" not in payload:
+                raise OAuthProviderError()
+        elif "refresh_token_expires_in" in payload:
             raise OAuthProviderError()
         self._expiry_from_seconds(payload, "refresh_token_expires_in")
 

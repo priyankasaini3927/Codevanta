@@ -20,13 +20,13 @@ from app.models.github_installation import GitHubInstallation
 from app.models.job import Job
 from app.models.repository import Repository
 from app.models.user_installation_access import UserInstallationAccess
+from app.services.installation_service import installation_claim_key
 
 logger = get_logger(__name__)
 
 ALLOWED_EVENTS = {"installation", "installation_repositories"}
 _SUSPEND_ACTIONS = {"suspend", "suspended"}
 _UNSUSPEND_ACTIONS = {"unsuspend", "unsuspended"}
-_METADATA_ACTIONS = {"created", "updated", "new_permissions_accepted"} | _UNSUSPEND_ACTIONS
 
 
 class GitHubWebhookService:
@@ -138,31 +138,145 @@ class GitHubWebhookService:
 
     def _apply_installation(self, payload: dict) -> None:
         action = payload.get("action")
-        installation_data, account_login, account_type = self._parse_installation(payload)
+        installation_data, account_login, account_type = self._parse_installation(
+            payload
+        )
         installation_id = installation_data["id"]
+
         if action in _SUSPEND_ACTIONS:
-            self._deactivate_installation(installation_id, remove_access=False)
+            self._suspend_installation(
+                installation_id,
+                account_login,
+                account_type,
+            )
+
         elif action == "deleted":
-            self._deactivate_installation(installation_id, remove_access=True)
-        elif action in _METADATA_ACTIONS:
-            self._upsert_installation(installation_id, account_login, account_type)
+            self._deactivate_installation(
+                installation_id,
+                remove_access=True,
+                account_login=account_login,
+                account_type=account_type,
+            )
+
+        elif action in _UNSUSPEND_ACTIONS:
+            self._upsert_installation(
+                installation_id,
+                account_login,
+                account_type,
+                clear_suspension=True,
+            )
+
+        elif action in {"created", "updated", "new_permissions_accepted"}:
+            self._upsert_installation(
+                installation_id,
+                account_login,
+                account_type,
+            )
+
         else:
             raise WebhookValidationError()
 
-    def _deactivate_installation(self, installation_id: int, *, remove_access: bool) -> None:
-        installation = self._find_installation(installation_id)
+    def _suspend_installation(
+        self,
+        installation_id: int,
+        account_login: str,
+        account_type: str,
+    ) -> None:
+        installation = self._find_installation(
+            installation_id,
+            for_update=True,
+        )
+
         if installation is None:
+            # Persist suspension even when no local installation exists.
+            # This prevents an in-flight setup callback from using stale
+            # lifecycle verification to create and claim this installation.
+            now = self._now()
+            installation = GitHubInstallation(
+                id=str(uuid4()),
+                installation_id=installation_id,
+                account_login=account_login,
+                account_type=account_type,
+                suspended_at=now,
+                lifecycle_version=1,
+            )
+            self.db.add(installation)
+            self.db.flush()
             return
+
+        if installation.deleted_at is not None:
+            return
+
+        if installation.suspended_at is not None:
+            return
+
+        now = self._now()
+
+        repositories = self.db.scalars(
+            select(Repository).where(
+                Repository.installation_id == installation.id
+            )
+        ).all()
+
+        for repo in repositories:
+            repo.is_active = False
+
+        installation.account_login = account_login
+        installation.account_type = account_type
+        installation.suspended_at = now
+        installation.lifecycle_version = (
+            installation.lifecycle_version or 0
+        ) + 1
+
+    def _deactivate_installation(
+        self,
+        installation_id: int,
+        *,
+        remove_access: bool,
+        account_login: str = "",
+        account_type: str = "",
+    ) -> None:
+        # Lock the installation row first. Setup ownership mutation acquires
+        # the same row lock before touching access rows or the claim marker,
+        # so deletion and setup serialize instead of interleaving.
+        now = self._now()
+        installation = self._find_installation(installation_id, for_update=True)
+        created_tombstone = False
+        if installation is None:
+            if not remove_access:
+                return
+            # Durable tombstone: a deletion for an installation that has no
+            # local row must still be remembered. Otherwise a setup that was
+            # verified before this deletion could later create a fresh row
+            # and restore ownership from stale verification.
+            installation = GitHubInstallation(
+                id=str(uuid4()),
+                installation_id=installation_id,
+                account_login=account_login,
+                account_type=account_type,
+                deleted_at=now,
+                lifecycle_version=1,
+            )
+            self.db.add(installation)
+            self.db.flush()
+            created_tombstone = True
+
+        access_rows = []
+        if remove_access:
+            # Same lock order as setup: installation row, access rows, claim.
+            access_rows = self.db.scalars(
+                select(UserInstallationAccess)
+                .where(UserInstallationAccess.installation_id == installation.id)
+                .with_for_update()
+            ).all()
+
         for repo in self.db.scalars(
             select(Repository).where(Repository.installation_id == installation.id)
         ).all():
             repo.is_active = False
+
         if remove_access:
-            for access in self.db.scalars(
-                select(UserInstallationAccess).where(
-                    UserInstallationAccess.installation_id == installation.id
-                )
-            ).all():
+            for access in access_rows:
                 # Audit before revoking, in the same transaction: if this
                 # insert fails, the whole lifecycle operation rolls back and
                 # access is not silently lost without a record.
@@ -188,8 +302,44 @@ class GitHubWebhookService:
                 )
                 self.db.delete(access)
 
-    def _upsert_installation(self, installation_id: int, account_login: str, account_type: str) -> GitHubInstallation:
-        installation = self._find_installation(installation_id)
+            # A deleted installation may be reinstalled with the same GitHub
+            # installation ID. Release the ownership claim so the verified
+            # installing user can claim the preserved local row again.
+            claim = self.db.scalar(
+                select(Job)
+                .where(
+                    Job.idempotency_key
+                    == installation_claim_key(installation.installation_id)
+                )
+                .with_for_update()
+            )
+
+            if claim is not None:
+                self.db.delete(claim)
+
+            # Every newly applied deletion delivery invalidates any in-flight
+            # setup snapshot, even when the row is already a tombstone. A
+            # same-delivery retry never reaches here because the webhook
+            # delivery claim rejects it first, so idempotency is preserved.
+            if not created_tombstone:
+                installation.deleted_at = now
+                installation.suspended_at = None
+                installation.lifecycle_version = (
+                    installation.lifecycle_version or 0
+                ) + 1
+
+    def _upsert_installation(
+        self,
+        installation_id: int,
+        account_login: str,
+        account_type: str,
+        *,
+        clear_suspension: bool = False,
+    ) -> GitHubInstallation:
+        installation = self._find_installation(
+            installation_id,
+            for_update=True,
+        )
         if installation is None:
             installation = GitHubInstallation(
                 id=str(uuid4()),
@@ -199,15 +349,30 @@ class GitHubWebhookService:
             )
             self.db.add(installation)
             self.db.flush()
-        else:
-            installation.account_login = account_login
-            installation.account_type = account_type
+            return installation
+
+        installation.account_login = account_login
+        installation.account_type = account_type
+
+        # A metadata event must never revive a deleted installation.
+        if clear_suspension and installation.deleted_at is None:
+            if installation.suspended_at is not None:
+                installation.suspended_at = None
+                installation.lifecycle_version = (
+                    installation.lifecycle_version or 0
+                ) + 1
+
         return installation
 
-    def _find_installation(self, installation_id: int) -> GitHubInstallation | None:
-        return self.db.scalar(
-            select(GitHubInstallation).where(GitHubInstallation.installation_id == installation_id)
+    def _find_installation(
+        self, installation_id: int, *, for_update: bool = False
+    ) -> GitHubInstallation | None:
+        statement = select(GitHubInstallation).where(
+            GitHubInstallation.installation_id == installation_id
         )
+        if for_update:
+            statement = statement.with_for_update()
+        return self.db.scalar(statement)
 
     # --- repository lifecycle ---
 
@@ -215,24 +380,53 @@ class GitHubWebhookService:
         action = payload.get("action")
         if action not in {"added", "removed"}:
             raise WebhookValidationError()
-        installation_data, _, _ = self._parse_installation(payload, account_optional=True)
-        installation = self._find_installation(installation_data["id"])
+
+        installation_data, _, _ = self._parse_installation(
+            payload,
+            account_optional=True,
+        )
+
         added = payload.get("repositories_added")
         removed = payload.get("repositories_removed")
+
         if not isinstance(added, list) or not isinstance(removed, list):
             raise WebhookValidationError()
-        # Validate the full payload before any catalog mutation.
-        parsed_added = self._parse_repository_list(added, reject_duplicate_ids=True)
+
+        # Validate the complete payload before touching database records.
+        parsed_added = self._parse_repository_list(
+            added,
+            reject_duplicate_ids=True,
+        )
         parsed_removed_ids = [
-            repo["id"] for repo in self._parse_repository_list(removed, reject_duplicate_ids=False)
+            repo["id"]
+            for repo in self._parse_repository_list(
+                removed,
+                reject_duplicate_ids=False,
+            )
         ]
+
+        # Lock installation first, matching setup/deletion lock ordering.
+        installation = self._find_installation(
+            installation_data["id"],
+            for_update=True,
+        )
+
         if installation is None:
-            # Webhooks never grant ownership; nothing to apply yet.
+            return
+        # Ignore delayed events for deleted or suspended installations.
+        if (
+            installation.deleted_at is not None
+            or installation.suspended_at is not None
+        ):
             return
         for repo in parsed_added:
             self._upsert_repository(installation, repo)
         for repo_id in parsed_removed_ids:
-            existing = self.db.scalar(select(Repository).where(Repository.github_repo_id == repo_id))
+            existing = self.db.scalar(
+                select(Repository)
+                .where(Repository.github_repo_id == repo_id)
+                .with_for_update()
+            )
             if existing is not None and existing.installation_id == installation.id:
                 existing.is_active = False
 

@@ -16,7 +16,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from app.core.config import Settings
-from app.core.exceptions import GitHubAppConfigurationError, GitHubAppProviderError
+from app.core.exceptions import (
+    GitHubAppConfigurationError,
+    GitHubAppProviderError,
+    GitHubInstallationSuspendedError,
+)
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -194,7 +198,9 @@ class GitHubAppService:
 
         Uses App authentication (not an installation token and never an OAuth
         user token). Raises GitHubAppProviderError on any provider, transport,
-        or payload problem without exposing credentials.
+        or malformed payload problem without exposing credentials. A suspended
+        installation raises GitHubInstallationSuspendedError (a setup error)
+        so the API returns the same generic 400 as local suspension.
         """
         if isinstance(installation_id, bool) or not isinstance(installation_id, int) or installation_id <= 0:
             raise ValueError("Installation ID must be a positive integer.")
@@ -235,9 +241,12 @@ class GitHubAppService:
             or not isinstance(remote_id, int)
             or remote_id != installation_id
             or not isinstance(account, dict)
-            or payload.get("suspended_at") is not None
         ):
             raise GitHubAppProviderError()
+        if payload.get("suspended_at") is not None:
+            # A suspended installation is a setup failure, not a provider
+            # outage: surface the same generic 400 used for local suspension.
+            raise GitHubInstallationSuspendedError()
         login = account.get("login")
         account_type = account.get("type")
         if (
