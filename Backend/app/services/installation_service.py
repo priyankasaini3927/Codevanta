@@ -16,6 +16,11 @@ from app.core.exceptions import (
     InstallationSetupError,
     NotFoundError,
 )
+from app.core.job_lifecycle import (
+    JOB_KIND_MARKER,
+    JOB_STATUS_COMPLETED,
+    MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
+)
 from app.core.logging import get_logger
 from app.core.security import generate_oauth_state, hash_token
 from app.models.github_installation import GitHubInstallation
@@ -31,7 +36,7 @@ logger = get_logger(__name__)
 _SLUG_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,98}[A-Za-z0-9])?")
 _SUPPORTED_SETUP_ACTIONS = {"install", "update"}
 OWNER_ROLE = "owner"
-INSTALLATION_CLAIM_JOB_TYPE = "github_installation_claim"
+INSTALLATION_CLAIM_JOB_TYPE = MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM
 INSTALLATION_CLAIM_KEY_PREFIX = "github-installation-claim:"
 
 
@@ -242,9 +247,10 @@ class InstallationService:
         self.db.add(
             Job(
                 id=str(uuid4()),
+                job_kind=JOB_KIND_MARKER,
                 job_type=INSTALLATION_CLAIM_JOB_TYPE,
                 payload={"installation_id": metadata.installation_id},
-                status="completed",
+                status=JOB_STATUS_COMPLETED,
                 available_at=self._now(),
                 completed_at=self._now(),
                 idempotency_key=installation_claim_key(metadata.installation_id),

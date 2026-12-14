@@ -23,6 +23,11 @@ from app.core.exceptions import (
     NotFoundError,
     UnauthorizedError,
 )
+from app.core.job_lifecycle import (
+    JOB_KIND_MARKER,
+    JOB_STATUS_COMPLETED,
+    MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
+)
 from app.core.security import encrypt_token, hash_token
 from app.database.session import get_db
 from app.main import create_app
@@ -37,7 +42,11 @@ from app.models.user_installation_access import UserInstallationAccess
 from app.services.github_app_service import GitHubAppService, GitHubInstallationMetadata
 from app.services.github_user_service import GitHubUserService
 from app.services.github_webhook_service import GitHubWebhookService
-from app.services.installation_service import InstallationService, installation_claim_key
+from app.services.installation_service import (
+    INSTALLATION_CLAIM_JOB_TYPE,
+    InstallationService,
+    installation_claim_key,
+)
 
 
 @pytest.fixture
@@ -201,6 +210,16 @@ def test_callback_success_persists_installation_and_owner_access(inst_db, inst_s
     assert access[0].access_role == "owner"
     state_row = inst_db.scalar(select(OAuthState))
     assert state_row is not None and state_row.consumed_at is not None
+
+    claim = inst_db.scalar(
+        select(Job).where(Job.idempotency_key == installation_claim_key(777))
+    )
+    assert claim is not None
+    assert claim.job_kind == JOB_KIND_MARKER
+    assert claim.job_type == MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM
+    assert claim.status == JOB_STATUS_COMPLETED
+    assert claim.idempotency_key == installation_claim_key(777)
+    assert claim.completed_at is not None
 
 
 def test_callback_replay_of_consumed_state_rejected(inst_db, inst_settings) -> None:
@@ -926,7 +945,7 @@ def test_multiple_access_rows_fail_closed_as_inconsistent_ownership(
     assert sorted(row.user_id for row in access) == sorted(owner_ids)
     assert (
         inst_db.scalar(
-            select(Job).where(Job.job_type == "github_installation_claim")
+            select(Job).where(Job.job_type == INSTALLATION_CLAIM_JOB_TYPE)
         )
         is None
     )

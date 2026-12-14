@@ -20,6 +20,12 @@ from app.core.exceptions import (
     WebhookSignatureError,
     WebhookValidationError,
 )
+from app.core.job_lifecycle import (
+    JOB_KIND_MARKER,
+    JOB_STATUS_COMPLETED,
+    MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
+    MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+)
 from app.core.security import verify_github_webhook_signature
 from app.database.session import get_db
 from app.main import create_app
@@ -148,6 +154,23 @@ def test_installation_created_creates_record_without_granting_access(hook_db) ->
     assert hook_db.scalars(select(UserInstallationAccess)).all() == []
 
 
+def test_webhook_delivery_marker_is_explicitly_classified(hook_db) -> None:
+    outcome = make_service(hook_db).process(
+        "installation", DELIVERY, installation_payload()
+    )
+    assert outcome == "processed"
+
+    marker = hook_db.scalar(
+        select(Job).where(Job.idempotency_key == f"github-webhook:{DELIVERY}")
+    )
+    assert marker is not None
+    assert marker.job_kind == JOB_KIND_MARKER
+    assert marker.job_type == MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY
+    assert marker.status == JOB_STATUS_COMPLETED
+    assert marker.idempotency_key == f"github-webhook:{DELIVERY}"
+    assert marker.completed_at is not None
+
+
 def test_installation_updated_refreshes_account_metadata(hook_db) -> None:
     _, installation = seed_installation(hook_db)
     payload = installation_payload("updated")
@@ -183,9 +206,10 @@ def test_installation_deleted_deactivates_and_removes_access_preserving_history(
     hook_db.add(
         Job(
             id="ownership-claim",
-            job_type="github_installation_claim",
+            job_kind=JOB_KIND_MARKER,
+            job_type=MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
             payload={"installation_id": 777},
-            status="completed",
+            status=JOB_STATUS_COMPLETED,
             available_at=datetime.now(UTC).replace(tzinfo=None),
             idempotency_key=installation_claim_key(777),
         )
@@ -344,9 +368,10 @@ def test_installation_deleted_ownerless_releases_claim_without_audit(hook_db) ->
     hook_db.add(
         Job(
             id="ownership-claim",
-            job_type="github_installation_claim",
+            job_kind=JOB_KIND_MARKER,
+            job_type=MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
             payload={"installation_id": 777},
-            status="completed",
+            status=JOB_STATUS_COMPLETED,
             available_at=datetime.now(UTC).replace(tzinfo=None),
             idempotency_key=installation_claim_key(777),
         )
@@ -654,8 +679,8 @@ def test_generic_sqlalchemy_failure_propagates_after_rollback(hook_db, monkeypat
 def test_preexisting_delivery_key_returns_duplicate_without_applying(hook_db) -> None:
     seed_installation(hook_db)
     hook_db.add(Job(
-        id="existing-claim", job_type="github_webhook_delivery", payload={},
-        status="completed", available_at=datetime.now(UTC).replace(tzinfo=None),
+        id="existing-claim", job_kind=JOB_KIND_MARKER, job_type=MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, payload={},
+        status=JOB_STATUS_COMPLETED, available_at=datetime.now(UTC).replace(tzinfo=None),
         idempotency_key=f"github-webhook:{DELIVERY}",
     ))
     hook_db.commit()

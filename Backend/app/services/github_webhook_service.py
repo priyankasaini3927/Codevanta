@@ -10,6 +10,11 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.exceptions import WebhookValidationError
+from app.core.job_lifecycle import (
+    JOB_KIND_MARKER,
+    JOB_STATUS_COMPLETED,
+    MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+)
 from app.core.logging import get_logger
 from app.core.repository_metadata import (
     InvalidRepositoryMetadataError,
@@ -116,9 +121,10 @@ class GitHubWebhookService:
         self.db.add(
             Job(
                 id=str(uuid4()),
-                job_type="github_webhook_delivery",
+                job_kind=JOB_KIND_MARKER,
+                job_type=MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
                 payload={"event": event_type, "action": str(payload.get("action", ""))[:50]},
-                status="completed",
+                status=JOB_STATUS_COMPLETED,
                 available_at=now,
                 completed_at=now,
                 idempotency_key=f"github-webhook:{delivery_id}",
