@@ -1,5 +1,4 @@
 
-import React from "react";
 import {
     ArrowRight,
     Play,
@@ -623,7 +622,7 @@ export default function Landing() {
                 <div className="relative z-10 mx-auto max-w-[1250px]">
                     <div className="mb-12 text-center">
                         <p className="mb-4 text-xs font-extrabold tracking-[5px] text-violet-300 sm:text-sm">
-                            WHAT REP​​OPILOT OFFERS
+                            WHAT CODEVANTA OFFERS
                         </p>
 
                         <h2 className="text-3xl font-black sm:text-4xl lg:text-5xl">

@@ -52,9 +52,12 @@ function GlassTransition() {
     const navigateRef = useRef(navigate);
     const activeRef = useRef(false);
     const timersRef = useRef([]);
+    useEffect(() => {
+        navigateRef.current = navigate;
+    }, [navigate]);
 
     // Keep the latest navigation function without restarting the listener.
-    navigateRef.current = navigate;
+
 
     useEffect(() => {
         const handleTransition = (event) => {

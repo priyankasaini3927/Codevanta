@@ -10,7 +10,6 @@ import {
     BarChart3,
     Settings,
     ArrowRight,
-    ChevronDown,
     Menu,
     X,
 } from "lucide-react";
@@ -63,8 +62,8 @@ function Sidebar({ onClose }) {
                                 onClose();
                             }}
                             className={`flex w-full items-center gap-4 rounded-xl px-4 py-3 text-left text-sm font-medium transition ${active
-                                    ? "bg-gradient-to-r from-[#6d14f5] to-[#3716a8] text-white shadow-[0_0_20px_rgba(124,58,237,0.7)]"
-                                    : "text-indigo-200 hover:bg-white/5"
+                                ? "bg-gradient-to-r from-[#6d14f5] to-[#3716a8] text-white shadow-[0_0_20px_rgba(124,58,237,0.7)]"
+                                : "text-indigo-200 hover:bg-white/5"
                                 }`}
                         >
                             <Icon className="h-5 w-5 text-violet-400" />

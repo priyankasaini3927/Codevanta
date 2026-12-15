@@ -4,7 +4,7 @@ import { useNavigate, useLocation } from "react-router-dom";
 import {
     Home, Folder, AlertCircle, Sparkles, GitPullRequest, BarChart3, Settings,
     Search, Bell, ChevronDown, ChevronRight, Play, ArrowRight, ArrowUp,
-    TriangleAlert, GitBranch, Zap, Check, Menu, X,
+    TriangleAlert, GitBranch, Zap, Check, Menu, X, Shield,
 } from "lucide-react";
 import { FaGithub, FaFolder, FaExclamationTriangle, FaCodeBranch } from "react-icons/fa";
 import { FaShield } from "react-icons/fa6";
@@ -22,10 +22,42 @@ const NAV = [
 ];
 
 const STATS = [
-    { value: "12", label: "Total Repositories", change: "+2", icon: FaFolder, color: "#8b5cf6", wave: "M0 60 C20 52 30 40 50 42 S75 46 92 36 S115 8 128 12 S142 28 150 22" },
-    { value: "8", label: "Detected Bugs", change: "+1", icon: FaExclamationTriangle, color: "#ec4899", wave: "M0 60 C14 46 24 34 40 40 S62 52 78 38 S100 6 118 8 S138 22 150 14" },
-    { value: "5", label: "Open Pull Requests", change: "+1", icon: FaCodeBranch, color: "#1d9bf0", wave: "M0 60 C18 48 32 36 48 40 S72 44 88 38 S108 30 118 18 S138 4 150 12" },
-    { value: "92%", label: "Code Quality", change: "+2%", icon: FaShield, color: "#10d9a0", wave: "M0 58 C14 40 26 36 40 44 S58 42 68 30 S88 36 100 26 S118 8 130 14 S144 10 150 4" },
+    {
+        value: "12",
+        label: "Total Repositories",
+        change: "+2",
+        icon: FaFolder,
+        color: "#8b5cf6",
+        route: "/repositories",
+        wave: "M0 60 C20 52 30 40 50 42 S75 46 92 36 S115 8 128 12 S142 28 150 22",
+    },
+    {
+        value: "8",
+        label: "Detected Bugs",
+        change: "+1",
+        icon: FaExclamationTriangle,
+        color: "#ec4899",
+        route: "/issues",
+        wave: "M0 60 C14 46 24 34 40 40 S62 52 78 38 S100 6 118 8 S138 22 150 14",
+    },
+    {
+        value: "5",
+        label: "Open Pull Requests",
+        change: "+1",
+        icon: FaCodeBranch,
+        color: "#1d9bf0",
+        route: "/pull-requests",
+        wave: "M0 60 C18 48 32 36 48 40 S72 44 88 38 S108 30 118 18 S138 4 150 12",
+    },
+    {
+        value: "92%",
+        label: "Code Quality",
+        change: "+2%",
+        icon: FaShield,
+        color: "#10d9a0",
+        route: "/code-review",
+        wave: "M0 58 C14 40 26 36 40 44 S58 42 68 30 S88 36 100 26 S118 8 130 14 S144 10 150 4",
+    },
 ];
 
 const TONES = {
@@ -47,6 +79,52 @@ const ACTIVITY = [
     { title: "3 New Issues Detected", repo: "Sarvya", time: "15m ago", tag: "High", tone: "pink", icon: TriangleAlert, bg: "bg-pink-600", dot: "#ec4899" },
     { title: "New Pull Request", repo: "GenOps", time: "1h ago", tag: "Open", tone: "blue", icon: GitBranch, bg: "bg-blue-600", dot: "#1d9bf0" },
     { title: "Repository Scan Completed", repo: "AI-Email-Classifier", time: "1d ago", tag: "Success", tone: "green", icon: Check, bg: "bg-emerald-600", dot: "#10d9a0" },
+];
+
+const ALL_ACTIVITY = [
+    ...ACTIVITY,
+    { title: "Repository Added", repo: "EdgeGen", time: "2d ago", tag: "New", tone: "purple", icon: FaFolder, bg: "bg-violet-600", dot: "#8b5cf6" },
+    { title: "Code Quality Improved", repo: "Sarvya", time: "2d ago", tag: "Success", tone: "green", icon: Check, bg: "bg-emerald-600", dot: "#10d9a0" },
+    { title: "Pull Request Updated", repo: "GenOps", time: "3d ago", tag: "Open", tone: "blue", icon: GitBranch, bg: "bg-blue-600", dot: "#1d9bf0" },
+    { title: "Security Scan Completed", repo: "AI-Email-Classifier", time: "3d ago", tag: "Success", tone: "green", icon: Shield, bg: "bg-emerald-600", dot: "#10d9a0" },
+];
+
+const TOUR_ITEMS = [
+    {
+        title: "Dashboard",
+        description: "Get a complete overview of your repositories, detected bugs, open pull requests, code quality and recent activity.",
+        route: "/dashboard",
+    },
+    {
+        title: "Repositories",
+        description: "Connect and manage your GitHub repositories. Monitor repository health, scan status and repository information.",
+        route: "/repositories",
+    },
+    {
+        title: "Issues & Bugs",
+        description: "Discover detected bugs, review their severity and track issues that need attention.",
+        route: "/issues",
+    },
+    {
+        title: "AI Code Review",
+        description: "Use AI-powered analysis to identify code problems, code smells and possible improvements.",
+        route: "/code-review",
+    },
+    {
+        title: "Pull Requests",
+        description: "Track open pull requests and review changes across your repositories.",
+        route: "/pull-requests",
+    },
+    {
+        title: "Reports",
+        description: "Explore code quality insights, repository analytics and project reports.",
+        route: "/reports",
+    },
+    {
+        title: "Settings",
+        description: "Manage your profile, preferences, appearance, security and integrations.",
+        route: "/settings",
+    },
 ];
 
 const gradientBtn =
@@ -107,8 +185,7 @@ function Sidebar({ isOpen, onClose }) {
 
     return (
         <aside
-            className={`fixed inset-y-0 left-0 z-[70] flex h-screen w-64 shrink-0 flex-col overflow-y-auto border-r border-indigo-400/15 bg-gradient-to-b from-[#080820] via-[#080820] to-[#11083b] p-6 transition-transform duration-300 lg:sticky lg:top-0 lg:z-auto lg:translate-x-0 ${isOpen ? "translate-x-0" : "-translate-x-full"
-                }`}
+            className={`fixed inset-y-0 left-0 z-[70] flex h-screen w-64 shrink-0 flex-col overflow-y-auto border-r border-indigo-400/15 bg-gradient-to-b from-[#080820] via-[#080820] to-[#11083b] p-6 transition-transform duration-300 lg:sticky lg:top-0 lg:z-auto lg:translate-x-0 ${isOpen ? "translate-x-0" : "-translate-x-full"}`}
         >
             <div className="mb-10 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
@@ -120,18 +197,24 @@ function Sidebar({ isOpen, onClose }) {
                     </span>
                 </div>
 
-                <button
-                    onClick={onClose}
-                    className="rounded-lg p-2 text-indigo-300 hover:bg-white/10 lg:hidden"
-                    aria-label="Close sidebar"
-                >
+                <button onClick={onClose} className="rounded-lg p-2 text-indigo-300 hover:bg-white/10 lg:hidden" aria-label="Close sidebar">
                     <X className="h-5 w-5" />
                 </button>
             </div>
 
             <nav className="space-y-2">
                 {NAV.map(({ label, icon: Icon, badge }) => {
-                    const active = location.pathname === routes[label];
+                    const routesMap = {
+                        Dashboard: "/dashboard",
+                        Repositories: "/repositories",
+                        Issues: "/issues",
+                        "AI Code Review": "/code-review",
+                        "Pull Requests": "/pull-requests",
+                        Reports: "/reports",
+                        Settings: "/settings",
+                    };
+
+                    const active = location.pathname === routesMap[label];
 
                     return (
                         <button
@@ -147,12 +230,7 @@ function Sidebar({ isOpen, onClose }) {
                         >
                             <Icon className="h-5 w-5 text-violet-400" />
                             <span className="flex-1">{label}</span>
-
-                            {badge && (
-                                <span className="grid h-6 w-6 place-items-center rounded-full bg-violet-700 text-xs">
-                                    {badge}
-                                </span>
-                            )}
+                            {badge && <span className="grid h-6 w-6 place-items-center rounded-full bg-violet-700 text-xs">{badge}</span>}
                         </button>
                     );
                 })}
@@ -206,19 +284,12 @@ function Header({ searchQuery, setSearchQuery, onMenuClick }) {
 
     return (
         <header className="flex min-w-0 items-center justify-between gap-3">
-            {/* Mobile menu button */}
-            <button
-                onClick={onMenuClick}
-                className="shrink-0 rounded-xl border border-violet-500/30 bg-[#100d38] p-3 text-violet-300 transition hover:bg-violet-600/20 lg:hidden"
-                aria-label="Open navigation menu"
-            >
+            <button onClick={onMenuClick} className="shrink-0 rounded-xl border border-violet-500/30 bg-[#100d38] p-3 text-violet-300 transition hover:bg-violet-600/20 lg:hidden" aria-label="Open navigation menu">
                 <Menu className="h-5 w-5" />
             </button>
 
-            {/* Search bar */}
             <label className="flex min-w-0 flex-1 items-center gap-3 rounded-xl border border-indigo-400/20 bg-[#100d38] px-3 py-3 focus-within:border-violet-500 sm:px-5">
                 <Search className="h-5 w-5 shrink-0 text-indigo-300" />
-
                 <input
                     type="search"
                     value={searchQuery}
@@ -229,7 +300,6 @@ function Header({ searchQuery, setSearchQuery, onMenuClick }) {
             </label>
 
             <div className="flex shrink-0 items-center gap-3 sm:gap-6">
-                {/* Notifications */}
                 <div className="relative">
                     <button
                         aria-label="Notifications"
@@ -240,7 +310,6 @@ function Header({ searchQuery, setSearchQuery, onMenuClick }) {
                         className="relative rounded-lg p-1 transition hover:bg-white/5"
                     >
                         <Bell className="h-6 w-6 text-indigo-200" />
-
                         {unreadCount > 0 && (
                             <span className="absolute -right-2 -top-2 grid h-5 w-5 place-items-center rounded-full bg-pink-600 text-[11px] font-bold">
                                 {unreadCount}
@@ -252,11 +321,7 @@ function Header({ searchQuery, setSearchQuery, onMenuClick }) {
                         <div className="absolute right-0 z-50 mt-4 w-72 overflow-hidden rounded-2xl border border-violet-500/30 bg-[#100d32] shadow-[0_0_30px_rgba(109,40,217,0.3)] sm:w-80">
                             <div className="flex items-center justify-between border-b border-indigo-400/20 p-4">
                                 <h3 className="font-bold">Notifications</h3>
-
-                                <button
-                                    onClick={() => setNotifications([])}
-                                    className="text-xs text-violet-400 hover:text-violet-300"
-                                >
+                                <button onClick={() => setNotifications([])} className="text-xs text-violet-400 hover:text-violet-300">
                                     Mark all as read
                                 </button>
                             </div>
@@ -264,13 +329,9 @@ function Header({ searchQuery, setSearchQuery, onMenuClick }) {
                             {notifications.length > 0 ? (
                                 <div className="max-h-80 overflow-y-auto">
                                     {notifications.map((item) => (
-                                        <div
-                                            key={item.id}
-                                            className="border-b border-indigo-400/10 p-4 transition hover:bg-white/5"
-                                        >
+                                        <div key={item.id} className="border-b border-indigo-400/10 p-4 transition hover:bg-white/5">
                                             <div className="flex items-start gap-3">
                                                 <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-violet-400 shadow-[0_0_8px_#a78bfa]" />
-
                                                 <div>
                                                     <p className="text-sm font-semibold">{item.title}</p>
                                                     <p className="mt-1 text-xs leading-5 text-indigo-300">{item.message}</p>
@@ -281,15 +342,12 @@ function Header({ searchQuery, setSearchQuery, onMenuClick }) {
                                     ))}
                                 </div>
                             ) : (
-                                <p className="p-6 text-center text-sm text-indigo-300">
-                                    You're all caught up!
-                                </p>
+                                <p className="p-6 text-center text-sm text-indigo-300">You're all caught up!</p>
                             )}
                         </div>
                     )}
                 </div>
 
-                {/* Profile menu */}
                 <div className="relative">
                     <button
                         aria-label="Account menu"
@@ -302,7 +360,6 @@ function Header({ searchQuery, setSearchQuery, onMenuClick }) {
                         <span className="grid h-10 w-10 place-items-center rounded-full border border-violet-400/40 bg-gradient-to-br from-violet-700 to-indigo-800 text-lg font-bold shadow-[0_0_15px_rgba(139,92,246,0.3)]">
                             S
                         </span>
-
                         <ChevronDown className="hidden h-4 w-4 text-indigo-200 sm:block" />
                     </button>
 
@@ -312,27 +369,11 @@ function Header({ searchQuery, setSearchQuery, onMenuClick }) {
                                 <p className="font-semibold">Swagatika</p>
                                 <p className="mt-1 text-xs text-indigo-300">CodeVanta User</p>
                             </div>
-
-                            <button
-                                onClick={() => {
-                                    navigate("/settings");
-                                    setShowProfile(false);
-                                }}
-                                className="mt-2 w-full rounded-lg px-3 py-2.5 text-left text-sm text-indigo-200 transition hover:bg-violet-600/20 hover:text-white"
-                            >
-                                <Settings className="mr-3 inline h-4 w-4" />
-                                Settings
+                            <button onClick={() => { navigate("/settings"); setShowProfile(false); }} className="mt-2 w-full rounded-lg px-3 py-2.5 text-left text-sm text-indigo-200 transition hover:bg-violet-600/20 hover:text-white">
+                                <Settings className="mr-3 inline h-4 w-4" /> Settings
                             </button>
-
-                            <button
-                                onClick={() => {
-                                    navigate("/dashboard");
-                                    setShowProfile(false);
-                                }}
-                                className="w-full rounded-lg px-3 py-2.5 text-left text-sm text-indigo-200 transition hover:bg-violet-600/20 hover:text-white"
-                            >
-                                <Home className="mr-3 inline h-4 w-4" />
-                                Dashboard
+                            <button onClick={() => { navigate("/dashboard"); setShowProfile(false); }} className="w-full rounded-lg px-3 py-2.5 text-left text-sm text-indigo-200 transition hover:bg-violet-600/20 hover:text-white">
+                                <Home className="mr-3 inline h-4 w-4" /> Dashboard
                             </button>
                         </div>
                     )}
@@ -348,41 +389,31 @@ function HeroArt() {
     const stars = [[40, 40], [95, 205], [150, 25], [215, 238], [300, 18], [470, 45], [520, 215], [575, 70], [250, 70], [430, 250]];
 
     return (
-        <svg
-            viewBox="0 0 640 276"
-            preserveAspectRatio="xMaxYMid slice"
-            className="pointer-events-none absolute right-0 top-0 hidden h-full w-[52%] xl:block"
-            aria-hidden="true"
-        >
+        <svg viewBox="0 0 640 276" preserveAspectRatio="xMaxYMid slice" className="pointer-events-none absolute right-0 top-0 hidden h-full w-[52%] xl:block" aria-hidden="true">
             <defs>
                 <radialGradient id="rpHalo">
                     <stop offset="0" stopColor="#5b21ff" stopOpacity="0.75" />
                     <stop offset="1" stopColor="#5b21ff" stopOpacity="0" />
                 </radialGradient>
-
                 <radialGradient id="rpPlanet" cx="0.22" cy="0.22" r="0.8">
                     <stop offset="0" stopColor="#a855f7" />
                     <stop offset="0.35" stopColor="#4c1dcf" />
                     <stop offset="1" stopColor="#0b0638" />
                 </radialGradient>
-
                 <linearGradient id="rpScreen" x1="0" y1="0" x2="1" y2="1">
                     <stop offset="0" stopColor="#0a0730" />
                     <stop offset="0.6" stopColor="#1e1070" />
                     <stop offset="1" stopColor="#4c1d95" />
                 </linearGradient>
-
                 <linearGradient id="rpDeck" x1="0" y1="0" x2="1" y2="1">
                     <stop offset="0" stopColor="#4338ca" />
                     <stop offset="1" stopColor="#1a1058" />
                 </linearGradient>
-
                 <linearGradient id="rpRing" x1="0" y1="0" x2="1" y2="0">
                     <stop offset="0" stopColor="#a855f7" />
                     <stop offset="0.5" stopColor="#3b82f6" />
                     <stop offset="1" stopColor="#22d3ee" />
                 </linearGradient>
-
                 <filter id="rpGlow" x="-50%" y="-50%" width="200%" height="200%">
                     <feGaussianBlur stdDeviation="4" result="blur" />
                     <feMerge>
@@ -408,9 +439,7 @@ function HeroArt() {
                 <path d="M80 160 A250 58 0 0 1 580 160" strokeWidth="2" opacity="0.8" />
             </g>
 
-            <path d="M273 55 L458 33 Q469 32 466 43 L426 188 Q424 195 416 195 L233 190 Q224 190 227 181 L263 63 Q265 56 273 55 Z"
-                fill="#2a1a80" stroke="#a5b4fc" strokeWidth="2" filter="url(#rpGlow)" />
-
+            <path d="M273 55 L458 33 Q469 32 466 43 L426 188 Q424 195 416 195 L233 190 Q224 190 227 181 L263 63 Q265 56 273 55 Z" fill="#2a1a80" stroke="#a5b4fc" strokeWidth="2" filter="url(#rpGlow)" />
             <path d="M276 63 L454 42 L417 185 L238 181 Z" fill="url(#rpScreen)" />
 
             <foreignObject x="307" y="74" width="76" height="76">
@@ -449,42 +478,132 @@ function HeroArt() {
 /* ---------- hero ---------- */
 
 function Hero() {
+    const [showTour, setShowTour] = useState(false);
+    const [step, setStep] = useState(0);
+    const navigate = useNavigate();
+
+    const current = TOUR_ITEMS[step];
+
     return (
-        <section className="relative overflow-hidden rounded-2xl border border-violet-500/35 bg-gradient-to-r from-[#080722] via-[#0b0735] to-[#130858] p-6 shadow-[0_0_24px_rgba(91,33,255,0.20)] sm:p-8 lg:p-10">
-            <div className="relative z-10">
-                <h1 className="text-3xl font-bold lg:text-4xl">
-                    Welcome back,{" "}
-                    <span className="bg-gradient-to-r from-violet-500 to-blue-400 bg-clip-text text-transparent">Swagatika</span>! 👋
-                </h1>
+        <>
+            <section className="relative overflow-hidden rounded-2xl border border-violet-500/35 bg-gradient-to-r from-[#080722] via-[#0b0735] to-[#130858] p-6 shadow-[0_0_24px_rgba(91,33,255,0.20)] sm:p-8 lg:p-10">
+                <div className="relative z-10">
+                    <h1 className="text-3xl font-bold lg:text-4xl">
+                        Welcome back,{" "}
+                        <span className="bg-gradient-to-r from-violet-500 to-blue-400 bg-clip-text text-transparent">Swagatika</span>! 👋
+                    </h1>
 
-                <p className="mt-4 max-w-lg leading-7 text-indigo-200">
-                    Your AI-powered development companion is ready. Review, analyze and improve your repositories with ease.
-                </p>
+                    <p className="mt-4 max-w-lg leading-7 text-indigo-200">
+                        Your AI-powered development companion is ready. Review, analyze and improve your repositories with ease.
+                    </p>
 
-                <div className="mt-7 flex flex-wrap gap-3 sm:gap-5">
-                    <button className={`flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold sm:px-6 ${gradientBtn}`}>
-                        <FaGithub className="h-5 w-5" /> Connect GitHub
-                    </button>
+                    <div className="mt-7 flex flex-wrap gap-3 sm:gap-5">
+                        <button
+                            onClick={() => navigate("/repositories")}
+                            className={`flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold sm:px-6 ${gradientBtn}`}
+                        >
+                            <FaGithub className="h-5 w-5" /> Connect GitHub
+                        </button>
 
-                    <button className="flex items-center gap-2 rounded-xl border border-violet-500/50 px-5 py-3 text-sm font-medium hover:bg-white/5 sm:px-6">
-                        <Play className="h-4 w-4 text-violet-400" /> View Quick Tour
-                    </button>
+                        <button
+                            onClick={() => {
+                                setStep(0);
+                                setShowTour(true);
+                            }}
+                            className="flex items-center gap-2 rounded-xl border border-violet-500/50 px-5 py-3 text-sm font-medium hover:bg-white/5 sm:px-6"
+                        >
+                            <Play className="h-4 w-4 text-violet-400" /> View Quick Tour
+                        </button>
+                    </div>
                 </div>
-            </div>
 
-            <HeroArt />
-        </section>
+                <HeroArt />
+            </section>
+
+            {showTour && (
+                <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+                    <div className="relative w-full max-w-lg rounded-2xl border border-violet-500/40 bg-gradient-to-br from-[#15103c] to-[#08071f] p-6 shadow-[0_0_40px_rgba(124,58,237,0.3)] sm:p-8">
+                        <button
+                            onClick={() => setShowTour(false)}
+                            className="absolute right-5 top-5 rounded-lg p-2 text-indigo-300 hover:bg-white/10"
+                            aria-label="Close quick tour"
+                        >
+                            <X className="h-5 w-5" />
+                        </button>
+
+                        <div className="mb-6 flex items-center gap-3">
+                            <span className="grid h-12 w-12 place-items-center rounded-xl bg-violet-600/20 text-violet-300">
+                                <Sparkles className="h-6 w-6" />
+                            </span>
+                            <div>
+                                <p className="text-xs font-semibold uppercase tracking-widest text-violet-400">CodeVanta Quick Tour</p>
+                                <h2 className="text-xl font-bold">Explore your workspace</h2>
+                            </div>
+                        </div>
+
+                        <div className="mb-6 flex gap-1.5">
+                            {TOUR_ITEMS.map((item, index) => (
+                                <div
+                                    key={item.title}
+                                    className={`h-1.5 flex-1 rounded-full ${index <= step ? "bg-violet-500" : "bg-indigo-950"}`}
+                                />
+                            ))}
+                        </div>
+
+                        <p className="text-xs text-indigo-400">STEP {step + 1} OF {TOUR_ITEMS.length}</p>
+                        <h3 className="mt-3 text-2xl font-bold text-white">{current.title}</h3>
+                        <p className="mt-3 min-h-20 text-sm leading-7 text-indigo-200">{current.description}</p>
+
+                        <div className="mt-7 flex flex-wrap items-center justify-between gap-3">
+                            <button onClick={() => setShowTour(false)} className="text-sm text-indigo-300 hover:text-white">
+                                Skip tour
+                            </button>
+
+                            <div className="flex gap-2">
+                                <button
+                                    disabled={step === 0}
+                                    onClick={() => setStep((prev) => prev - 1)}
+                                    className="rounded-xl border border-violet-500/30 px-4 py-2.5 text-sm disabled:opacity-30"
+                                >
+                                    Previous
+                                </button>
+
+                                {step < TOUR_ITEMS.length - 1 ? (
+                                    <button onClick={() => setStep((prev) => prev + 1)} className={`rounded-xl px-5 py-2.5 text-sm font-semibold ${gradientBtn}`}>
+                                        Next <ArrowRight className="ml-1 inline h-4 w-4" />
+                                    </button>
+                                ) : (
+                                    <button
+                                        onClick={() => {
+                                            setShowTour(false);
+                                            navigate(current.route);
+                                        }}
+                                        className={`rounded-xl px-5 py-2.5 text-sm font-semibold ${gradientBtn}`}
+                                    >
+                                        Explore <ArrowRight className="ml-1 inline h-4 w-4" />
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </>
     );
 }
 
 /* ---------- stat cards ---------- */
 
-function StatCard({ value, label, change, icon: Icon, color, wave }) {
+function StatCard({ value, label, change, icon: Icon, color, wave, route }) {
     const id = `wave-${color.slice(1)}`;
+    const navigate = useNavigate();
 
     return (
-        <div
-            className="relative overflow-hidden rounded-2xl border p-5 sm:p-6"
+        <button
+            type="button"
+            onClick={() => navigate(route)}
+            aria-label={`Open ${label}`}
+            className="group relative w-full cursor-pointer overflow-hidden rounded-2xl border p-5 text-left transition duration-300 hover:-translate-y-1 hover:brightness-125 sm:p-6"
             style={{
                 borderColor: `${color}99`,
                 background: `radial-gradient(circle at 12% 50%, ${color}30, transparent 55%), linear-gradient(135deg, ${color}20, #0b092b 70%, ${color}14)`,
@@ -514,24 +633,30 @@ function StatCard({ value, label, change, icon: Icon, color, wave }) {
                         <stop offset="1" stopColor={color} stopOpacity="0" />
                     </linearGradient>
                 </defs>
-
                 <path d={`${wave} L150 60 L0 60 Z`} fill={`url(#${id})`} />
                 <path d={wave} stroke={color} strokeWidth="2.5" style={{ filter: `drop-shadow(0 0 4px ${color})` }} />
             </svg>
-        </div>
+
+            <span className="absolute bottom-2 right-4 text-[10px] text-indigo-300 opacity-0 transition group-hover:opacity-100">
+                View details <ArrowRight className="ml-1 inline h-3 w-3" />
+            </span>
+        </button>
     );
 }
 
 /* ---------- panel header ---------- */
 
-function PanelHeader({ icon: Icon, iconClass, title }) {
+function PanelHeader({ icon: Icon, iconClass, title, onViewAll }) {
     return (
         <div className="mb-3 flex items-center justify-between gap-2">
             <h2 className="flex items-center gap-3 text-lg font-bold sm:gap-4 sm:text-xl">
                 <Icon className={`h-6 w-6 shrink-0 ${iconClass}`} /> {title}
             </h2>
 
-            <button className="flex shrink-0 items-center gap-2 text-sm font-medium text-blue-400 hover:text-blue-300">
+            <button
+                onClick={onViewAll}
+                className="flex shrink-0 items-center gap-2 text-sm font-medium text-blue-400 hover:text-blue-300"
+            >
                 View All <ArrowRight className="h-4 w-4" />
             </button>
         </div>
@@ -541,10 +666,10 @@ function PanelHeader({ icon: Icon, iconClass, title }) {
 /* ---------- repositories ---------- */
 
 function Repositories({ searchQuery }) {
+    const navigate = useNavigate();
+
     const filteredRepos = REPOS.filter((repo) =>
-        `${repo.name} ${repo.desc}`
-            .toLowerCase()
-            .includes(searchQuery.toLowerCase())
+        `${repo.name} ${repo.desc}`.toLowerCase().includes(searchQuery.toLowerCase())
     );
 
     return (
@@ -563,7 +688,14 @@ function Repositories({ searchQuery }) {
             {filteredRepos.length > 0 ? (
                 <ul className="divide-y divide-indigo-400/10">
                     {filteredRepos.map((repo) => (
-                        <li key={repo.name} className="flex min-w-0 cursor-pointer items-center gap-3 rounded-lg px-1 py-2.5 hover:bg-white/5 sm:gap-4 sm:px-2">
+                        <li
+                            key={repo.name}
+                            onClick={() => navigate("/repositories")}
+                            onKeyDown={(e) => e.key === "Enter" && navigate("/repositories")}
+                            role="button"
+                            tabIndex={0}
+                            className="flex min-w-0 cursor-pointer items-center gap-3 rounded-lg px-1 py-2.5 transition hover:bg-violet-500/10 sm:gap-4 sm:px-2"
+                        >
                             <FaGithub className="h-8 w-8 shrink-0 sm:h-9 sm:w-9" />
 
                             <div className="min-w-0 flex-1">
@@ -589,38 +721,97 @@ function Repositories({ searchQuery }) {
 /* ---------- recent activity ---------- */
 
 function RecentActivity() {
+    const [showAll, setShowAll] = useState(false);
+
     return (
-        <section className={`${panel} min-w-0 p-4 sm:p-6`}>
-            <PanelHeader icon={Zap} iconClass="fill-pink-500 text-pink-500" title="Recent Activity" />
+        <>
+            <section className={`${panel} min-w-0 p-4 sm:p-6`}>
+                <PanelHeader
+                    icon={Zap}
+                    iconClass="fill-pink-500 text-pink-500"
+                    title="Recent Activity"
+                    onViewAll={() => setShowAll(true)}
+                />
 
-            <ul>
-                {ACTIVITY.map(({ title, repo, time, tag, tone, icon: Icon, bg, dot }, i) => (
-                    <li key={title} className="relative flex min-w-0 items-center gap-3 pl-7 sm:gap-4 sm:pl-8">
-                        {i < ACTIVITY.length - 1 && (
-                            <span className="absolute left-[5px] top-1/2 h-full w-px bg-violet-500/50" />
-                        )}
+                <ul>
+                    {ACTIVITY.map(({ title, repo, time, tag, tone, icon: Icon, bg, dot }, i) => (
+                        <li key={title} className="relative flex min-w-0 items-center gap-3 pl-7 sm:gap-4 sm:pl-8">
+                            {i < ACTIVITY.length - 1 && (
+                                <span className="absolute left-[5px] top-1/2 h-full w-px bg-violet-500/50" />
+                            )}
 
-                        <span
-                            className="absolute left-0 top-1/2 h-3 w-3 -translate-y-1/2 rounded-full"
-                            style={{ background: dot, boxShadow: `0 0 10px ${dot}` }}
-                        />
+                            <span
+                                className="absolute left-0 top-1/2 h-3 w-3 -translate-y-1/2 rounded-full"
+                                style={{ background: dot, boxShadow: `0 0 10px ${dot}` }}
+                            />
 
-                        <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-full sm:h-10 sm:w-10 ${bg}`}>
-                            <Icon className="h-5 w-5" />
-                        </span>
+                            <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-full sm:h-10 sm:w-10 ${bg}`}>
+                                <Icon className="h-5 w-5" />
+                            </span>
 
-                        <div className="flex min-w-0 flex-1 items-center gap-2 border-b border-indigo-400/10 py-2.5 sm:gap-3">
-                            <div className="min-w-0 flex-1">
-                                <p className="truncate text-sm font-semibold">{title}</p>
-                                <p className="truncate text-xs text-indigo-300">{repo} • {time}</p>
+                            <div className="flex min-w-0 flex-1 items-center gap-2 border-b border-indigo-400/10 py-2.5 sm:gap-3">
+                                <div className="min-w-0 flex-1">
+                                    <p className="truncate text-sm font-semibold">{title}</p>
+                                    <p className="truncate text-xs text-indigo-300">{repo} • {time}</p>
+                                </div>
+                                <Pill tone={tone}>{tag}</Pill>
+                            </div>
+                        </li>
+                    ))}
+                </ul>
+            </section>
+
+            {showAll && (
+                <div
+                    className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+                    onClick={() => setShowAll(false)}
+                >
+                    <div
+                        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-violet-500/40 bg-gradient-to-br from-[#15103c] to-[#08071f] shadow-[0_0_40px_rgba(124,58,237,0.3)]"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="flex items-center justify-between border-b border-indigo-400/20 p-5 sm:p-6">
+                            <div>
+                                <h2 className="text-xl font-bold">All Recent Activity</h2>
+                                <p className="mt-1 text-xs text-indigo-300">
+                                    {ALL_ACTIVITY.length} activities in your workspace
+                                </p>
                             </div>
 
-                            <Pill tone={tone}>{tag}</Pill>
+                            <button
+                                onClick={() => setShowAll(false)}
+                                className="rounded-lg p-2 text-indigo-300 hover:bg-white/10"
+                                aria-label="Close activity history"
+                            >
+                                <X className="h-5 w-5" />
+                            </button>
                         </div>
-                    </li>
-                ))}
-            </ul>
-        </section>
+
+                        <div className="max-h-[65vh] overflow-y-auto p-5 sm:p-6">
+                            {ALL_ACTIVITY.map(({ title, repo, time, tag, tone, icon: Icon, bg, dot }) => (
+                                <div key={`${title}-${repo}`} className="flex items-center gap-3 border-b border-indigo-400/10 py-4 last:border-0">
+                                    <span
+                                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                        style={{ background: dot, boxShadow: `0 0 8px ${dot}` }}
+                                    />
+
+                                    <span className={`grid h-10 w-10 shrink-0 place-items-center rounded-full ${bg}`}>
+                                        <Icon className="h-5 w-5" />
+                                    </span>
+
+                                    <div className="min-w-0 flex-1">
+                                        <p className="text-sm font-semibold">{title}</p>
+                                        <p className="mt-1 text-xs text-indigo-300">{repo} • {time}</p>
+                                    </div>
+
+                                    <Pill tone={tone}>{tag}</Pill>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+            )}
+        </>
     );
 }
 
@@ -633,7 +824,6 @@ export default function Dashboard() {
     return (
         <div className="flex min-h-screen min-w-0 overflow-x-hidden bg-[#05051b] bg-[radial-gradient(circle_at_0%_100%,#26066b_0%,transparent_22%),radial-gradient(circle_at_100%_100%,#092b82_0%,transparent_22%),radial-gradient(circle_at_60%_0%,#10084a_0%,transparent_35%)] text-white">
 
-            {/* Mobile backdrop */}
             {isSidebarOpen && (
                 <button
                     onClick={() => setIsSidebarOpen(false)}

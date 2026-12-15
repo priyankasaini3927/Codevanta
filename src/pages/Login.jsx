@@ -1,17 +1,9 @@
-import React, { useState } from "react";
+
 import { Link } from "react-router-dom";
-import {
-    Mail,
-    Lock,
-    ArrowRight,
-    Eye,
-    EyeOff,
-    Sparkles,
-} from "lucide-react";
+import { ArrowRight, Sparkles } from "lucide-react";
+import { loginWithGitHub } from "../services/authService";
 
 export default function Login() {
-    const [showPassword, setShowPassword] = useState(false);
-
     return (
         <main className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[#050516] px-5 py-12 text-white">
 
@@ -20,7 +12,8 @@ export default function Login() {
             <div className="absolute -right-32 bottom-0 h-96 w-96 rounded-full bg-blue-700/30 blur-[120px]" />
 
             {/* Background grid */}
-            <div className="absolute inset-0 opacity-[0.08]"
+            <div
+                className="absolute inset-0 opacity-[0.08]"
                 style={{
                     backgroundImage:
                         "linear-gradient(rgba(168,85,247,.5) 1px, transparent 1px), linear-gradient(90deg, rgba(168,85,247,.5) 1px, transparent 1px)",
@@ -61,81 +54,32 @@ export default function Login() {
                     </h1>
 
                     <p className="mt-2 text-sm text-gray-400">
-                        Sign in to continue to your CodeVanta workspace.
+                        Sign in securely using your GitHub account to continue to CodeVanta.
                     </p>
                 </div>
 
-                {/* Login form */}
-                <form onSubmit={(e) => e.preventDefault()}>
-
-                    <div className="mb-5">
-                        <label className="mb-2 block text-sm font-semibold text-gray-300">
-                            Email Address
-                        </label>
-
-                        <div className="flex items-center rounded-xl border border-white/10 bg-[#08081b] px-4 transition focus-within:border-violet-400/70 focus-within:shadow-[0_0_15px_rgba(139,92,246,.15)]">
-                            <Mail size={18} className="text-violet-400" />
-
-                            <input
-                                type="email"
-                                placeholder="Enter your email"
-                                required
-                                className="w-full bg-transparent px-3 py-4 text-sm text-white outline-none placeholder:text-gray-500"
-                            />
-                        </div>
-                    </div>
-
-                    <div className="mb-4">
-                        <div className="mb-2 flex items-center justify-between">
-                            <label className="text-sm font-semibold text-gray-300">
-                                Password
-                            </label>
-
-                            <button
-                                type="button"
-                                className="text-xs font-semibold text-violet-400 transition hover:text-fuchsia-300"
-                            >
-                                Forgot Password?
-                            </button>
-                        </div>
-
-                        <div className="flex items-center rounded-xl border border-white/10 bg-[#08081b] px-4 transition focus-within:border-violet-400/70 focus-within:shadow-[0_0_15px_rgba(139,92,246,.15)]">
-                            <Lock size={18} className="text-violet-400" />
-
-                            <input
-                                type={showPassword ? "text" : "password"}
-                                placeholder="Enter your password"
-                                required
-                                className="w-full bg-transparent px-3 py-4 text-sm text-white outline-none placeholder:text-gray-500"
-                            />
-
-                            <button
-                                type="button"
-                                onClick={() => setShowPassword(!showPassword)}
-                                className="text-gray-400 transition hover:text-white"
-                            >
-                                {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
-                            </button>
-                        </div>
-                    </div>
-
-                    <label className="mb-7 flex cursor-pointer items-center gap-2 text-sm text-gray-400">
-                        <input
-                            type="checkbox"
-                            className="h-4 w-4 accent-violet-500"
-                        />
-                        Remember me
-                    </label>
-
-                    <button
-                        type="submit"
-                        className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 via-purple-600 to-blue-600 py-4 font-bold shadow-[0_0_25px_rgba(124,58,237,.35)] transition hover:-translate-y-1 hover:shadow-[0_0_35px_rgba(124,58,237,.55)]"
+                {/* GitHub authentication */}
+                <button
+                    type="button"
+                    onClick={loginWithGitHub}
+                    className="flex w-full items-center justify-center gap-3 rounded-xl bg-gradient-to-r from-violet-600 via-purple-600 to-blue-600 py-4 font-bold shadow-[0_0_25px_rgba(124,58,237,.35)] transition hover:-translate-y-1 hover:shadow-[0_0_35px_rgba(124,58,237,.55)]"
+                >
+                    <svg
+                        width="21"
+                        height="21"
+                        viewBox="0 0 24 24"
+                        fill="currentColor"
+                        aria-hidden="true"
                     >
-                        Login
-                        <ArrowRight size={18} />
-                    </button>
+                        <path d="M12 .9a11.1 11.1 0 0 0-3.51 21.63c.55.1.76-.24.76-.54v-2.1c-3.1.68-3.76-1.32-3.76-1.32-.5-1.3-1.24-1.65-1.24-1.65-1.02-.7.08-.69.08-.69 1.13.08 1.72 1.16 1.72 1.16 1 .1.75 2.06 3.25 1.56.1-.73.4-1.22.7-1.5-2.48-.28-5.08-1.24-5.08-5.52 0-1.22.44-2.21 1.16-2.99-.12-.29-.5-1.42.11-2.95 0 0 .95-.3 3.05 1.14a10.6 10.6 0 0 1 5.55 0c2.1-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.12 2.95.72.78 1.15 1.77 1.15 2.99 0 4.29-2.6 5.24-5.09 5.52.4.35.75 1.03.75 2.08v3.08c0 .3.2.65.76.54A11.1 11.1 0 0 0 12 .9Z" />
+                    </svg>
+                    Continue with GitHub
+                    <ArrowRight size={18} />
+                </button>
 
-                </form>
+                <p className="mt-5 text-center text-xs text-gray-500">
+                    You'll be redirected to GitHub to authorize CodeVanta.
+                </p>
 
                 {/* Sign up link */}
                 <p className="mt-8 text-center text-sm text-gray-400">
