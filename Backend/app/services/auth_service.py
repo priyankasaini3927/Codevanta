@@ -59,11 +59,13 @@ class AuthService:
     def _now() -> datetime:
         """Return a UTC datetime compatible with the existing naive DB columns."""
         return datetime.now(UTC).replace(tzinfo=None)
-
     @staticmethod
     def _create_http_client() -> httpx.Client:
-        return httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=False)
-
+        return httpx.Client(
+        timeout=HTTP_TIMEOUT,
+        follow_redirects=False,
+        trust_env=False,
+    ) 
     def _validate_oauth_configuration(self) -> None:
         if not all(
             (

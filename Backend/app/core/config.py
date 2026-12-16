@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     SQL_ECHO: bool = False
     API_V1_PREFIX: str = "/api/v1"
     CORS_ORIGINS: Annotated[list[str], NoDecode] = ["http://localhost:5173"]
-    FRONTEND_URL: str = "http://localhost:5173"
+    FRONTEND_URL: str = "http://localhost:5173/dashboard"
 
     # GitHub App & User Authorization
     GITHUB_APP_ID: str = ""

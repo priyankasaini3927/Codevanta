@@ -1,6 +1,7 @@
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
+import { getCurrentUser } from "../services/authService";
 import {
     Home, Folder, AlertCircle, Sparkles, GitPullRequest, BarChart3, Settings,
     Search, Bell, ChevronDown, ChevronRight, Play, ArrowRight, ArrowUp,
@@ -204,17 +205,7 @@ function Sidebar({ isOpen, onClose }) {
 
             <nav className="space-y-2">
                 {NAV.map(({ label, icon: Icon, badge }) => {
-                    const routesMap = {
-                        Dashboard: "/dashboard",
-                        Repositories: "/repositories",
-                        Issues: "/issues",
-                        "AI Code Review": "/code-review",
-                        "Pull Requests": "/pull-requests",
-                        Reports: "/reports",
-                        Settings: "/settings",
-                    };
-
-                    const active = location.pathname === routesMap[label];
+                    const active = location.pathname === routes[label];
 
                     return (
                         <button
@@ -254,7 +245,7 @@ function Sidebar({ isOpen, onClose }) {
 
 /* ---------- header ---------- */
 
-function Header({ searchQuery, setSearchQuery, onMenuClick }) {
+function Header({ searchQuery, setSearchQuery, onMenuClick, currentUser }) {
     const [showNotifications, setShowNotifications] = useState(false);
     const [showProfile, setShowProfile] = useState(false);
 
@@ -357,8 +348,16 @@ function Header({ searchQuery, setSearchQuery, onMenuClick }) {
                         }}
                         className="flex items-center gap-2 rounded-xl p-1 transition hover:bg-white/5"
                     >
-                        <span className="grid h-10 w-10 place-items-center rounded-full border border-violet-400/40 bg-gradient-to-br from-violet-700 to-indigo-800 text-lg font-bold shadow-[0_0_15px_rgba(139,92,246,0.3)]">
-                            S
+                        <span className="grid h-10 w-10 place-items-center overflow-hidden rounded-full border border-violet-400/40 bg-gradient-to-br from-violet-700 to-indigo-800 text-lg font-bold shadow-[0_0_15px_rgba(139,92,246,0.3)]">
+                            {currentUser?.avatar_url ? (
+                                <img
+                                    src={currentUser.avatar_url}
+                                    alt="GitHub profile"
+                                    className="h-full w-full object-cover"
+                                />
+                            ) : (
+                                (currentUser?.username?.[0] || "G").toUpperCase()
+                            )}
                         </span>
                         <ChevronDown className="hidden h-4 w-4 text-indigo-200 sm:block" />
                     </button>
@@ -366,8 +365,12 @@ function Header({ searchQuery, setSearchQuery, onMenuClick }) {
                     {showProfile && (
                         <div className="absolute right-0 z-50 mt-4 w-56 overflow-hidden rounded-2xl border border-violet-500/30 bg-[#100d32] p-2 shadow-[0_0_30px_rgba(109,40,217,0.3)]">
                             <div className="border-b border-indigo-400/20 px-3 py-3">
-                                <p className="font-semibold">Swagatika</p>
-                                <p className="mt-1 text-xs text-indigo-300">CodeVanta User</p>
+                                <p className="font-semibold">
+                                    {currentUser?.display_name || currentUser?.username || "GitHub User"}
+                                </p>
+                                <p className="mt-1 text-xs text-indigo-300">
+                                    @{currentUser?.username}
+                                </p>
                             </div>
                             <button onClick={() => { navigate("/settings"); setShowProfile(false); }} className="mt-2 w-full rounded-lg px-3 py-2.5 text-left text-sm text-indigo-200 transition hover:bg-violet-600/20 hover:text-white">
                                 <Settings className="mr-3 inline h-4 w-4" /> Settings
@@ -477,12 +480,16 @@ function HeroArt() {
 
 /* ---------- hero ---------- */
 
-function Hero() {
+function Hero({ currentUser }) {
     const [showTour, setShowTour] = useState(false);
     const [step, setStep] = useState(0);
     const navigate = useNavigate();
 
     const current = TOUR_ITEMS[step];
+    const displayName =
+        currentUser?.display_name ||
+        currentUser?.username ||
+        "GitHub User";
 
     return (
         <>
@@ -490,7 +497,7 @@ function Hero() {
                 <div className="relative z-10">
                     <h1 className="text-3xl font-bold lg:text-4xl">
                         Welcome back,{" "}
-                        <span className="bg-gradient-to-r from-violet-500 to-blue-400 bg-clip-text text-transparent">Swagatika</span>! 👋
+                        <span className="bg-gradient-to-r from-violet-500 to-blue-400 bg-clip-text text-transparent">{displayName}</span>! 👋
                     </h1>
 
                     <p className="mt-4 max-w-lg leading-7 text-indigo-200">
@@ -820,6 +827,72 @@ function RecentActivity() {
 export default function Dashboard() {
     const [searchQuery, setSearchQuery] = useState("");
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+    const [authStatus, setAuthStatus] = useState("loading");
+    const [currentUser, setCurrentUser] = useState(null);
+
+    const navigate = useNavigate();
+
+    useEffect(() => {
+        let isMounted = true;
+
+        const verifySession = async () => {
+            try {
+                const user = await getCurrentUser();
+
+                if (isMounted) {
+                    setCurrentUser(user);
+                    setAuthStatus("authenticated");
+                }
+            } catch (error) {
+                if (!isMounted) return;
+
+                if (error.response?.status === 401) {
+                    navigate("/login", { replace: true });
+                } else {
+                    console.error("Session verification failed:", error);
+                    setAuthStatus("error");
+                }
+            }
+        };
+
+        verifySession();
+
+        return () => {
+            isMounted = false;
+        };
+    }, [navigate]);
+
+    if (authStatus === "loading") {
+        return (
+            <div className="flex min-h-screen items-center justify-center bg-[#05051b] text-white">
+                <div className="text-center">
+                    <div className="mx-auto h-10 w-10 animate-spin rounded-full border-4 border-violet-500/30 border-t-violet-400" />
+                    <p className="mt-4 text-sm text-indigo-300">
+                        Verifying your session...
+                    </p>
+                </div>
+            </div>
+        );
+    }
+
+    if (authStatus === "error") {
+        return (
+            <div className="flex min-h-screen items-center justify-center bg-[#05051b] px-4 text-white">
+                <div className="text-center">
+                    <h2 className="text-xl font-bold">Unable to verify your session</h2>
+                    <p className="mt-2 text-sm text-indigo-300">
+                        Please check that the backend is running and try again.
+                    </p>
+                    <button
+                        onClick={() => window.location.reload()}
+                        className="mt-5 rounded-xl bg-violet-600 px-5 py-3 text-sm font-semibold hover:bg-violet-500"
+                    >
+                        Try Again
+                    </button>
+                </div>
+            </div>
+        );
+    }
 
     return (
         <div className="flex min-h-screen min-w-0 overflow-x-hidden bg-[#05051b] bg-[radial-gradient(circle_at_0%_100%,#26066b_0%,transparent_22%),radial-gradient(circle_at_100%_100%,#092b82_0%,transparent_22%),radial-gradient(circle_at_60%_0%,#10084a_0%,transparent_35%)] text-white">
@@ -842,9 +915,10 @@ export default function Dashboard() {
                     searchQuery={searchQuery}
                     setSearchQuery={setSearchQuery}
                     onMenuClick={() => setIsSidebarOpen(true)}
+                    currentUser={currentUser}
                 />
 
-                <Hero />
+                <Hero currentUser={currentUser} />
 
                 <div className="grid gap-4 sm:grid-cols-2 sm:gap-6 xl:grid-cols-4">
                     {STATS.map((stat) => (
