@@ -6,7 +6,11 @@ import httpx
 import pytest
 
 from app.core.config import Settings
-from app.core.exceptions import GitHubAppConfigurationError, GitHubAppProviderError
+from app.core.exceptions import (
+    GitHubAppConfigurationError,
+    GitHubAppProviderError,
+    GitHubResourceNotFoundError,
+)
 from app.services.github_api_client import GitHubApiClient
 from app.services.github_app_service import InstallationAccessToken, InstallationTokenCache
 
@@ -179,6 +183,45 @@ def test_api_client_http_error_is_safe_and_does_not_leak_token_or_jwt(tmp_path, 
     assert marker not in str(exc.value)
     assert marker not in caplog.text
     assert "Bearer" not in caplog.text
+
+
+@pytest.mark.parametrize("status_code", [404, 410])
+def test_api_client_missing_resource_is_distinguished_when_opted_in(status_code) -> None:
+    def handler(request):
+        return httpx.Response(status_code, text="resource is gone")
+
+    client = make_client(handler)
+    with pytest.raises(GitHubResourceNotFoundError) as exc:
+        client.get_json(1, "/x", allow_missing=True)
+    assert "resource is gone" not in str(exc.value)
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 429, 500])
+def test_api_provider_failures_are_not_treated_as_missing_resources(status_code) -> None:
+    def handler(request):
+        return httpx.Response(status_code, text="provider failure")
+
+    client = make_client(handler)
+    with pytest.raises(GitHubAppProviderError) as exc:
+        client.get_json(1, "/x", allow_missing=True)
+    assert not isinstance(exc.value, GitHubResourceNotFoundError)
+
+
+def test_api_client_missing_resource_stays_generic_without_opt_in() -> None:
+    client = make_client(lambda r: httpx.Response(404, text="missing"))
+    with pytest.raises(GitHubAppProviderError) as exc:
+        client.get_json(1, "/x")
+    assert not isinstance(exc.value, GitHubResourceNotFoundError)
+
+
+def test_api_client_transport_failure_is_not_treated_as_missing_resource() -> None:
+    def handler(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    client = make_client(handler)
+    with pytest.raises(GitHubAppProviderError) as exc:
+        client.get_json(1, "/x", allow_missing=True)
+    assert not isinstance(exc.value, GitHubResourceNotFoundError)
 
 
 def test_api_client_timeout_is_safe_error() -> None:

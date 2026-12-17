@@ -98,6 +98,18 @@ class GitHubAppProviderError(AppException):
     message = "GitHub App authorization could not be completed."
 
 
+class GitHubResourceNotFoundError(GitHubAppProviderError):
+    """A provider object is absent, allowing callers to skip only that object.
+
+    This remains a provider error outwardly. Callers handling multiple GitHub
+    objects may catch this subtype for a single missing object while still
+    propagating authentication, rate-limit, transport and server failures.
+    """
+
+    code = "github_resource_not_found"
+    message = "The requested GitHub resource was not found."
+
+
 class InstallationSetupError(AppException):
     status_code = status.HTTP_400_BAD_REQUEST
     code = "installation_setup_invalid"

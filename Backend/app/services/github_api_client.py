@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.core.config import Settings
-from app.core.exceptions import GitHubAppProviderError
+from app.core.exceptions import GitHubAppProviderError, GitHubResourceNotFoundError
 from app.core.logging import get_logger
 from app.services.github_app_service import (
     GITHUB_HTTP_TIMEOUT,
@@ -52,10 +52,23 @@ class GitHubApiClient:
 
     # --- public API ---
 
-    def get_json(self, installation_id: int, path: str, *, params: dict[str, Any] | None = None) -> Any:
+    def get_json(
+        self,
+        installation_id: int,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        allow_missing: bool = False,
+    ) -> Any:
+        """Fetch JSON, optionally distinguishing absent resources.
+
+        ``allow_missing=True`` maps only GitHub 404/410 responses to
+        ``GitHubResourceNotFoundError``. Every other failure keeps the
+        existing generic ``GitHubAppProviderError`` behavior.
+        """
         token = self._token_for(installation_id)
         url = self._resolve_url(path)
-        response = self._send(token, "GET", url, params=params)
+        response = self._send(token, "GET", url, params=params, allow_missing=allow_missing)
         return self._json_body(response)
 
     def request_json(
@@ -215,6 +228,7 @@ class GitHubApiClient:
         params: dict[str, Any] | None = None,
         json_body: Any = None,
         headers: dict[str, str] | None = None,
+        allow_missing: bool = False,
     ) -> httpx.Response:
         try:
             with self._http_client_factory() as client:
@@ -229,6 +243,11 @@ class GitHubApiClient:
                 )
                 response.raise_for_status()
                 return response
+        except httpx.HTTPStatusError as exc:
+            if allow_missing and exc.response.status_code in (404, 410):
+                raise GitHubResourceNotFoundError() from None
+            logger.warning("GitHub API request failed: %s", type(exc).__name__)
+            raise GitHubAppProviderError() from None
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("GitHub API request failed: %s", type(exc).__name__)
             raise GitHubAppProviderError() from None
