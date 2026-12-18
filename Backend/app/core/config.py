@@ -63,6 +63,12 @@ class Settings(BaseSettings):
     ANALYSIS_TOOL_OUTPUT_LIMIT_BYTES: int = 2_097_152
     ANALYSIS_TOOL_CONCURRENCY: int = 2
 
+    # Worker (MVP: MySQL-backed, single-process)
+    WORKER_POLL_INTERVAL_SECONDS: float = 5
+    WORKER_LEASE_SECONDS: int = 300
+    WORKER_SHUTDOWN_GRACE_SECONDS: int = 30
+    WORKER_ID: str = ""
+
     DATABASE_URL: str
 
     @property
@@ -85,6 +91,42 @@ class Settings(BaseSettings):
         if isinstance(value, str) and value.strip().isdigit():
             return int(value.strip())
         return value
+
+    @field_validator(
+        "WORKER_POLL_INTERVAL_SECONDS",
+        "WORKER_LEASE_SECONDS",
+        "WORKER_SHUTDOWN_GRACE_SECONDS",
+        mode="before",
+    )
+    @classmethod
+    def validate_worker_numeric_fields(cls, value: object, info) -> object:
+        """Reject booleans and invalid numeric strings for worker settings."""
+
+        field_name = info.field_name
+        if isinstance(value, bool):
+            raise ValueError(f"{field_name} must be a number")  # noqa: TRY004 - preserve ValueError-based config validation contract
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError(f"{field_name} must be a valid number")
+            # Accept plain int/float env-string forms; reject malformed values.
+            if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", stripped):
+                if "." in stripped:
+                    return float(stripped)
+                return int(stripped)
+            raise ValueError(f"{field_name} must be a valid number")
+        return value
+
+    @field_validator("WORKER_ID", mode="before")
+    @classmethod
+    def normalize_worker_id(cls, value: object) -> object:
+        """Normalize worker ID without exposing the provided value."""
+
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("WORKER_ID must be a string")  # noqa: TRY004 - preserve ValueError-based config validation contract
+        return value.strip()
 
     @field_validator("TOKEN_ENCRYPTION_KEY")
     @classmethod
@@ -208,6 +250,27 @@ class Settings(BaseSettings):
             raise ValueError("ANALYSIS_RUFF_SELECT must be E4,E7,E9,F,B,S")
         if not self.ANALYSIS_RUFF_EXECUTABLE or not self.ANALYSIS_BANDIT_EXECUTABLE:
             raise ValueError("analysis tool executables must be non-empty")
+        if self.WORKER_POLL_INTERVAL_SECONDS <= 0:
+            raise ValueError("WORKER_POLL_INTERVAL_SECONDS must be greater than zero")
+        if self.WORKER_POLL_INTERVAL_SECONDS > 60:
+            raise ValueError("WORKER_POLL_INTERVAL_SECONDS cannot exceed 60 seconds")
+        if self.WORKER_LEASE_SECONDS <= 0:
+            raise ValueError("WORKER_LEASE_SECONDS must be greater than zero")
+        if self.WORKER_LEASE_SECONDS > 3600:
+            raise ValueError("WORKER_LEASE_SECONDS cannot exceed 3600 seconds")
+        if self.WORKER_LEASE_SECONDS <= self.WORKER_POLL_INTERVAL_SECONDS:
+            raise ValueError(
+                "WORKER_LEASE_SECONDS must be greater than WORKER_POLL_INTERVAL_SECONDS"
+            )
+        if self.WORKER_SHUTDOWN_GRACE_SECONDS < 0:
+            raise ValueError("WORKER_SHUTDOWN_GRACE_SECONDS must be between 0 and 300 seconds")
+        if self.WORKER_SHUTDOWN_GRACE_SECONDS > 300:
+            raise ValueError("WORKER_SHUTDOWN_GRACE_SECONDS must be between 0 and 300 seconds")
+        if self.WORKER_ID:
+            if len(self.WORKER_ID) > 64:
+                raise ValueError("WORKER_ID must be 64 characters or fewer")
+            if not re.fullmatch(r"[A-Za-z0-9._:-]+", self.WORKER_ID):
+                raise ValueError("WORKER_ID contains invalid characters")
         return self
 
     model_config = SettingsConfigDict(
