@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 ENV_FILE_PATH = BACKEND_DIR / ".env"
+MAX_ANALYSIS_TOOL_CONCURRENCY = 8
 
 
 class Settings(BaseSettings):
@@ -49,6 +50,19 @@ class Settings(BaseSettings):
     SESSION_COOKIE_HTTPONLY: bool = True
     SESSION_COOKIE_SAMESITE: Literal["lax", "strict", "none"] = "lax"
 
+    # Analysis Engine (Day 7)
+    ANALYSIS_PROVIDER: Literal["noop"] = "noop"
+    ANALYSIS_MAX_FILES: int = 250
+    ANALYSIS_MAX_RAW_FINDINGS: int = 1_000
+    ANALYSIS_MAX_PERSISTED_FINDINGS: int = 500
+    ANALYSIS_RUFF_EXECUTABLE: str = "ruff"
+    ANALYSIS_BANDIT_EXECUTABLE: str = "bandit"
+    ANALYSIS_RUFF_SELECT: str = "E4,E7,E9,F,B,S"
+    ANALYSIS_TOOL_TIMEOUT_SECONDS: int = 30
+    ANALYSIS_TOTAL_STATIC_TIMEOUT_SECONDS: int = 300
+    ANALYSIS_TOOL_OUTPUT_LIMIT_BYTES: int = 2_097_152
+    ANALYSIS_TOOL_CONCURRENCY: int = 2
+
     DATABASE_URL: str
 
     @property
@@ -60,6 +74,17 @@ class Settings(BaseSettings):
     def effective_session_cookie_httponly(self) -> bool:
         """Always enforce HttpOnly session cookies in production."""
         return self.SESSION_COOKIE_HTTPONLY or self.APP_ENV == "production"
+
+    @field_validator("ANALYSIS_TOOL_CONCURRENCY", mode="before")
+    @classmethod
+    def validate_analysis_tool_concurrency(cls, value: object) -> object:
+        """Reject booleans before int coercion and preserve env-string parsing."""
+
+        if isinstance(value, bool):
+            raise ValueError("ANALYSIS_TOOL_CONCURRENCY must be an integer")
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+        return value
 
     @field_validator("TOKEN_ENCRYPTION_KEY")
     @classmethod
@@ -160,6 +185,29 @@ class Settings(BaseSettings):
             raise ValueError("GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS must not be negative")
         if self.GITHUB_INSTALLATION_SETUP_STATE_EXPIRE_MINUTES <= 0:
             raise ValueError("GITHUB_INSTALLATION_SETUP_STATE_EXPIRE_MINUTES must be positive")
+        for name in (
+            "ANALYSIS_MAX_FILES",
+            "ANALYSIS_MAX_RAW_FINDINGS",
+            "ANALYSIS_MAX_PERSISTED_FINDINGS",
+            "ANALYSIS_TOOL_TIMEOUT_SECONDS",
+            "ANALYSIS_TOTAL_STATIC_TIMEOUT_SECONDS",
+            "ANALYSIS_TOOL_OUTPUT_LIMIT_BYTES",
+            "ANALYSIS_TOOL_CONCURRENCY",
+        ):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive")
+        if self.ANALYSIS_TOOL_CONCURRENCY > MAX_ANALYSIS_TOOL_CONCURRENCY:
+            raise ValueError(
+                f"ANALYSIS_TOOL_CONCURRENCY cannot exceed {MAX_ANALYSIS_TOOL_CONCURRENCY}"
+            )
+        if self.ANALYSIS_MAX_PERSISTED_FINDINGS > self.ANALYSIS_MAX_RAW_FINDINGS:
+            raise ValueError(
+                "ANALYSIS_MAX_PERSISTED_FINDINGS cannot exceed ANALYSIS_MAX_RAW_FINDINGS"
+            )
+        if self.ANALYSIS_RUFF_SELECT != "E4,E7,E9,F,B,S":
+            raise ValueError("ANALYSIS_RUFF_SELECT must be E4,E7,E9,F,B,S")
+        if not self.ANALYSIS_RUFF_EXECUTABLE or not self.ANALYSIS_BANDIT_EXECUTABLE:
+            raise ValueError("analysis tool executables must be non-empty")
         return self
 
     model_config = SettingsConfigDict(
