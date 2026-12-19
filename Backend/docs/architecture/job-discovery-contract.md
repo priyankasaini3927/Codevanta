@@ -38,6 +38,16 @@ These criteria are grounded in the existing job lifecycle and attempt-budget con
 - `MAX_ATTEMPTS` is the maximum allowed `max_attempts` value in the lifecycle contract.
 - `now` uses the existing naive-UTC datetime convention used by persisted job timestamps.
 
+## Time eligibility boundary
+
+- A job is eligible when `available_at <= now`.
+- A job is not eligible when `available_at > now`.
+- Equality MUST be included: a job whose `available_at` is exactly equal to `now` is eligible.
+- `now` MUST be explicitly supplied by the discovery caller.
+- `now` and persisted `available_at` MUST follow the existing naive UTC datetime convention.
+- Discovery MUST NOT obtain the current time internally using system-clock functions.
+- Discovery MUST NOT silently convert aware timestamps or mix timezone-aware and timezone-naive values.
+
 ## Exclusions
 
 The following jobs are not eligible for discovery:
