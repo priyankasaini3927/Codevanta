@@ -1,10 +1,11 @@
-﻿"""Focused tests for empty-queue behavior in executable job discovery."""
+﻿"""Focused tests for executable job discovery."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
 import pytest
+from app.core.job_lifecycle import MAX_ATTEMPTS
 from app.models.job import Job
 from app.worker.discovery import discover_executable_jobs
 from sqlalchemy import create_engine, func, select
@@ -39,6 +40,39 @@ def db(engine) -> Session:
 
 def _count_jobs(session: Session) -> int:
     return int(session.scalar(select(func.count()).select_from(Job)) or 0)
+
+
+def _ids(rows) -> list[str]:
+    return [row.id for row in rows]
+
+
+def _make_job(
+    *,
+    job_id: str,
+    job_type: str = "repo_snapshot_sync",
+    status: str = "queued",
+    available_at: datetime,
+    attempts: int = 0,
+    max_attempts: int = 3,
+    job_kind: str = "executable",
+    idempotency_key: str | None = None,
+) -> Job:
+    payload = (
+        {"repository_id": REPO_ID}
+        if job_type == "repo_snapshot_sync"
+        else {"repository_id": REPO_ID, "commit_sha": "a" * 40}
+    )
+    return Job(
+        id=job_id,
+        job_kind=job_kind,
+        job_type=job_type,
+        payload=payload,
+        status=status,
+        attempts=attempts,
+        max_attempts=max_attempts,
+        available_at=available_at,
+        idempotency_key=idempotency_key or f"disc-{job_id}",
+    )
 
 
 def _make_non_eligible_future_job() -> Job:
@@ -129,6 +163,329 @@ def test_discover_executable_jobs_empty_result_does_not_change_job_state(
     assert persisted.attempts == 0
     assert persisted.max_attempts == 3
     assert persisted.available_at == datetime(2026, 1, 2, 0, 0, 0)
+    assert persisted.lease_token is None
+    assert persisted.lease_expires_at is None
+    assert persisted.locked_at is None
+    assert persisted.locked_by is None
+    assert persisted.started_at is None
+    assert persisted.completed_at is None
+    assert persisted.worker_heartbeat_at is None
+    assert persisted.last_error is None
+    assert persisted.error_code is None
+
+
+def test_discover_returns_eligible_executable_jobs_with_correct_dto_fields(
+    db: Session,
+) -> None:
+    job = _make_job(
+        job_id="10000000-0000-4000-8000-000000000001",
+        job_type="analysis_run",
+        available_at=datetime(2026, 1, 1, 0, 0, 0),
+        attempts=1,
+        max_attempts=4,
+    )
+    db.add(job)
+    db.commit()
+
+    result = discover_executable_jobs(db, now=datetime(2026, 1, 1, 0, 0, 1))
+
+    assert len(result) == 1
+    dto = result[0]
+    assert dto.id == "10000000-0000-4000-8000-000000000001"
+    assert dto.job_type == "analysis_run"
+    assert dto.available_at == datetime(2026, 1, 1, 0, 0, 0)
+    assert dto.attempts == 1
+    assert dto.max_attempts == 4
+    assert tuple(dto.__dataclass_fields__) == (
+        "id",
+        "job_type",
+        "available_at",
+        "attempts",
+        "max_attempts",
+    )
+
+
+def test_discover_orders_by_available_at_then_id(db: Session) -> None:
+    db.add_all(
+        [
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000004",
+                available_at=datetime(2026, 1, 1, 0, 0, 5),
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000003",
+                available_at=datetime(2026, 1, 1, 0, 0, 5),
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000002",
+                available_at=datetime(2026, 1, 1, 0, 0, 1),
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000001",
+                available_at=datetime(2026, 1, 1, 0, 0, 1),
+            ),
+        ]
+    )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=datetime(2026, 1, 1, 0, 1, 0))
+
+    assert _ids(result) == [
+        "10000000-0000-4000-8000-000000000001",
+        "10000000-0000-4000-8000-000000000002",
+        "10000000-0000-4000-8000-000000000003",
+        "10000000-0000-4000-8000-000000000004",
+    ]
+
+
+def test_discover_time_eligibility_includes_before_and_equal_excludes_future(
+    db: Session,
+) -> None:
+    now = datetime(2026, 1, 1, 12, 0, 0)
+    db.add_all(
+        [
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000001",
+                available_at=datetime(2026, 1, 1, 11, 59, 59),
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000002",
+                available_at=datetime(2026, 1, 1, 12, 0, 0),
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000003",
+                available_at=datetime(2026, 1, 1, 12, 0, 1),
+            ),
+        ]
+    )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now)
+
+    assert _ids(result) == [
+        "10000000-0000-4000-8000-000000000001",
+        "10000000-0000-4000-8000-000000000002",
+    ]
+
+
+def test_discover_attempt_budget_eligibility_respects_limits_and_boundaries(
+    db: Session,
+) -> None:
+    now = datetime(2026, 1, 1, 0, 0, 0)
+    db.add_all(
+        [
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000001",
+                available_at=now,
+                attempts=0,
+                max_attempts=1,
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000002",
+                available_at=now,
+                attempts=1,
+                max_attempts=1,
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000003",
+                available_at=now,
+                attempts=MAX_ATTEMPTS - 1,
+                max_attempts=MAX_ATTEMPTS,
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000004",
+                available_at=now,
+                attempts=MAX_ATTEMPTS,
+                max_attempts=MAX_ATTEMPTS,
+            ),
+        ]
+    )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now)
+
+    assert _ids(result) == [
+        "10000000-0000-4000-8000-000000000001",
+        "10000000-0000-4000-8000-000000000003",
+    ]
+
+
+def test_discover_job_type_filtering_returns_all_or_only_selected_type(
+    db: Session,
+) -> None:
+    now = datetime(2026, 1, 1, 0, 0, 0)
+    db.add_all(
+        [
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000001",
+                job_type="analysis_run",
+                available_at=now,
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000002",
+                job_type="repo_snapshot_sync",
+                available_at=now,
+            ),
+        ]
+    )
+    db.commit()
+
+    all_types = discover_executable_jobs(db, now=now)
+    only_repo = discover_executable_jobs(db, now=now, job_type="repo_snapshot_sync")
+    only_analysis = discover_executable_jobs(db, now=now, job_type="analysis_run")
+
+    assert _ids(all_types) == [
+        "10000000-0000-4000-8000-000000000001",
+        "10000000-0000-4000-8000-000000000002",
+    ]
+    assert _ids(only_repo) == ["10000000-0000-4000-8000-000000000002"]
+    assert _ids(only_analysis) == ["10000000-0000-4000-8000-000000000001"]
+
+
+def test_discover_job_type_filter_does_not_bypass_other_predicates(
+    db: Session,
+) -> None:
+    now = datetime(2026, 1, 1, 0, 0, 0)
+    db.add_all(
+        [
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000001",
+                job_type="repo_snapshot_sync",
+                status="queued",
+                available_at=now,
+                attempts=0,
+                max_attempts=3,
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000002",
+                job_type="repo_snapshot_sync",
+                status="running",
+                available_at=now,
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000003",
+                job_type="repo_snapshot_sync",
+                status="queued",
+                available_at=datetime(2026, 1, 1, 0, 0, 1),
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000004",
+                job_type="repo_snapshot_sync",
+                status="queued",
+                available_at=now,
+                attempts=3,
+                max_attempts=3,
+            ),
+            _make_job(
+                job_id="10000000-0000-4000-8000-000000000005",
+                job_type="analysis_run",
+                status="queued",
+                available_at=now,
+            ),
+        ]
+    )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now, job_type="repo_snapshot_sync")
+
+    assert _ids(result) == ["10000000-0000-4000-8000-000000000001"]
+
+
+def test_discover_default_limit_returns_no_more_than_10(db: Session) -> None:
+    now = datetime(2026, 1, 1, 0, 1, 0)
+    for i in range(12):
+        db.add(
+            _make_job(
+                job_id=f"10000000-0000-4000-8000-{i:012d}",
+                available_at=datetime(2026, 1, 1, 0, 0, i),
+            )
+        )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now)
+
+    assert len(result) == 10
+    assert _ids(result) == [f"10000000-0000-4000-8000-{i:012d}" for i in range(10)]
+
+
+def test_discover_explicit_limit_bounds_results(db: Session) -> None:
+    now = datetime(2026, 1, 1, 0, 1, 0)
+    for i in range(5):
+        db.add(
+            _make_job(
+                job_id=f"20000000-0000-4000-8000-{i:012d}",
+                available_at=datetime(2026, 1, 1, 0, 0, i),
+            )
+        )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now, limit=2)
+
+    assert _ids(result) == [
+        "20000000-0000-4000-8000-000000000000",
+        "20000000-0000-4000-8000-000000000001",
+    ]
+
+
+def test_discover_max_limit_100_is_respected(db: Session) -> None:
+    now = datetime(2026, 1, 1, 0, 0, 0)
+    for i in range(101):
+        db.add(
+            _make_job(
+                job_id=f"30000000-0000-4000-8000-{i:012d}",
+                available_at=datetime(2026, 1, 1, 0, 0, 0),
+                idempotency_key=f"limit-100-{i}",
+            )
+        )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now, limit=100)
+
+    assert len(result) == 100
+    assert result[0].id == "30000000-0000-4000-8000-000000000000"
+    assert result[-1].id == "30000000-0000-4000-8000-000000000099"
+
+
+def test_discover_is_read_only_and_does_not_mutate_persisted_jobs(db: Session) -> None:
+    now = datetime(2026, 1, 1, 0, 0, 0)
+    job = _make_job(
+        job_id="40000000-0000-4000-8000-000000000001",
+        job_type="repo_snapshot_sync",
+        available_at=now,
+        attempts=1,
+        max_attempts=3,
+    )
+    db.add(job)
+    db.commit()
+    db.expire_all()
+
+    called: list[str] = []
+    original_commit = db.commit
+    original_rollback = db.rollback
+    original_flush = db.flush
+    original_close = db.close
+    db.commit = lambda: called.append("commit")  # type: ignore[method-assign]
+    db.rollback = lambda: called.append("rollback")  # type: ignore[method-assign]
+    db.flush = lambda *args, **kwargs: called.append("flush")  # type: ignore[method-assign]
+    db.close = lambda: called.append("close")  # type: ignore[method-assign]
+    try:
+        result = discover_executable_jobs(db, now=now, job_type="repo_snapshot_sync")
+    finally:
+        db.close = original_close  # type: ignore[method-assign]
+        db.commit = original_commit  # type: ignore[method-assign]
+        db.rollback = original_rollback  # type: ignore[method-assign]
+        db.flush = original_flush  # type: ignore[method-assign]
+
+    assert len(result) == 1
+    assert called == []
+
+    db.expire_all()
+    persisted = db.get(Job, "40000000-0000-4000-8000-000000000001")
+    assert persisted is not None
+    assert persisted.status == "queued"
+    assert persisted.attempts == 1
+    assert persisted.max_attempts == 3
+    assert persisted.available_at == now
     assert persisted.lease_token is None
     assert persisted.lease_expires_at is None
     assert persisted.locked_at is None
