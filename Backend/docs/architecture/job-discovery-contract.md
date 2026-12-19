@@ -47,6 +47,21 @@ The following jobs are not eligible for discovery:
 - Future-scheduled jobs. A queued executable job with `available_at` later than `now` is not eligible until its scheduled time is reached.
 - Exhausted jobs. An exhausted job has no automatic execution attempts remaining (or reached a terminal non-retryable outcome) and is not eligible for discovery.
 
+## Ordering
+
+Eligible jobs MUST be ordered deterministically:
+
+1. `available_at ASC`.
+2. `id ASC` as a deterministic tie-breaker.
+
+This ordering ensures:
+
+- Earlier-eligible jobs are discovered before later-eligible jobs.
+- Jobs with identical `available_at` values have stable ordering.
+- Repeated discovery queries against an unchanged dataset return the same order.
+
+Discovery must not use priority scheduling or additional ordering fields.
+
 ## Boundaries
 
 - Discovery is read-only.
