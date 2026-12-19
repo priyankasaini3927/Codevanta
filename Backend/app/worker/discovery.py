@@ -55,11 +55,22 @@ def _validate_limit(limit: object) -> int:
     return limit
 
 
+def _validate_job_type_filter(job_type: object) -> str | None:
+    if job_type is None:
+        return None
+    if not isinstance(job_type, str):
+        raise TypeError("job_type must be a string or None")
+    if job_type not in EXECUTABLE_JOB_TYPES:
+        raise ValueError("job_type must be a registered executable job type")
+    return job_type
+
+
 def discover_executable_jobs(
     db: Session,
     *,
     now: datetime,
     limit: int = DEFAULT_DISCOVERY_LIMIT,
+    job_type: str | None = None,
 ) -> list[DiscoveredJob]:
     """Return eligible executable jobs in deterministic discovery order.
 
@@ -67,6 +78,7 @@ def discover_executable_jobs(
     """
     validated_now = _validate_now(now)
     validated_limit = _validate_limit(limit)
+    validated_job_type = _validate_job_type_filter(job_type)
 
     stmt = (
         select(
@@ -89,6 +101,8 @@ def discover_executable_jobs(
         .order_by(Job.available_at.asc(), Job.id.asc())
         .limit(validated_limit)
     )
+    if validated_job_type is not None:
+        stmt = stmt.where(Job.job_type == validated_job_type)
 
     with db.no_autoflush:
         rows = db.execute(stmt).all()
