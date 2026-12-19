@@ -64,13 +64,27 @@ class GitHubUserService:
 
     # --- public API ---
 
-    def verify_installation_access(self, user: User, installation_id: int) -> None:
-        """Raise unless GitHub confirms the user can access this installation.
 
-        Uses the authenticated user's GitHub App user access token and walks
-        every page of ``GET /user/installations``; a partial first page is
-        never trusted.
-        """
+    def list_user_installation_ids(self, user: User) -> set[int]:
+        """Return all GitHub App installations accessible to this user."""
+        try:
+            access_token = self._user_access_token(user)
+            return self._fetch_user_installation_ids(access_token)
+        except InstallationSetupError:
+            raise
+        except (httpx.HTTPError, SQLAlchemyError, ValueError, TypeError) as exc:
+            logger.warning(
+                "GitHub user installation discovery failed: %s",
+                type(exc).__name__,
+            )
+            raise InstallationSetupError() from None
+
+    def verify_installation_access(
+        self,
+        user: User,
+        installation_id: int,
+    ) -> None:
+        """Raise unless GitHub confirms the user can access this installation."""
         if (
             isinstance(installation_id, bool)
             or not isinstance(installation_id, int)
@@ -78,23 +92,10 @@ class GitHubUserService:
         ):
             raise InstallationSetupError()
 
-        try:
-            access_token = self._user_access_token(user)
-            installation_ids = self._fetch_user_installation_ids(access_token)
-        except InstallationSetupError:
-            raise
-        except (httpx.HTTPError, SQLAlchemyError, ValueError, TypeError) as exc:
-            logger.warning(
-                "GitHub user installation verification failed: %s",
-                type(exc).__name__,
-            )
-            raise InstallationSetupError() from None
+        installation_ids = self.list_user_installation_ids(user)
 
         if installation_id not in installation_ids:
             raise InstallationSetupError()
-
-    # --- user token lifecycle ---
-
     def _user_access_token(self, user: User) -> str:
         token = self.db.scalar(
             select(GitHubOAuthToken)

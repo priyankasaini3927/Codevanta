@@ -1,11 +1,12 @@
 
 import { useEffect, useState } from "react";
+import api from "../services/api";
 import { useNavigate, useLocation } from "react-router-dom";
 import { getCurrentUser } from "../services/authService";
 import {
     Home, Folder, AlertCircle, Sparkles, GitPullRequest, BarChart3, Settings,
     Search, Bell, ChevronDown, ChevronRight, Play, ArrowRight, ArrowUp,
-    TriangleAlert, GitBranch, Zap, Check, Menu, X, Shield,
+    TriangleAlert, GitBranch, Zap, Check, CheckCircle, Menu, X, Shield,
 } from "lucide-react";
 import { FaGithub, FaFolder, FaExclamationTriangle, FaCodeBranch } from "react-icons/fa";
 import { FaShield } from "react-icons/fa6";
@@ -506,7 +507,9 @@ function Hero({ currentUser }) {
 
                     <div className="mt-7 flex flex-wrap gap-3 sm:gap-5">
                         <button
-                            onClick={() => navigate("/repositories")}
+                            onClick={() => {
+                                window.location.href = `${api.defaults.baseURL}/installations/github/install`;
+                            }}
                             className={`flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold sm:px-6 ${gradientBtn}`}
                         >
                             <FaGithub className="h-5 w-5" /> Connect GitHub
@@ -829,8 +832,28 @@ export default function Dashboard() {
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
     const [authStatus, setAuthStatus] = useState("loading");
     const [currentUser, setCurrentUser] = useState(null);
+    const [showGitHubConnected, setShowGitHubConnected] = useState(false);
 
     const navigate = useNavigate();
+    const location = useLocation();
+
+    // Detect successful GitHub App installation and display confirmation.
+    useEffect(() => {
+        const params = new URLSearchParams(location.search);
+
+        if (params.get("github_app") === "connected") {
+            setShowGitHubConnected(true);
+
+            // Remove the query parameter so the popup does not reappear on refresh.
+            navigate("/dashboard", { replace: true });
+
+            const timer = setTimeout(() => {
+                setShowGitHubConnected(false);
+            }, 5000);
+
+            return () => clearTimeout(timer);
+        }
+    }, [location.search, navigate]);
 
     useEffect(() => {
         let isMounted = true;
@@ -896,6 +919,32 @@ export default function Dashboard() {
 
     return (
         <div className="flex min-h-screen min-w-0 overflow-x-hidden bg-[#05051b] bg-[radial-gradient(circle_at_0%_100%,#26066b_0%,transparent_22%),radial-gradient(circle_at_100%_100%,#092b82_0%,transparent_22%),radial-gradient(circle_at_60%_0%,#10084a_0%,transparent_35%)] text-white">
+
+            {/* GitHub connection success notification */}
+            {showGitHubConnected && (
+                <div className="fixed right-6 top-6 z-[200] flex max-w-[calc(100vw-3rem)] items-center gap-3 rounded-xl border border-emerald-500/30 bg-[#101827] px-5 py-4 shadow-2xl shadow-emerald-500/10">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-emerald-500/15">
+                        <CheckCircle className="h-5 w-5 text-emerald-400" />
+                    </div>
+
+                    <div>
+                        <p className="text-sm font-semibold text-white">
+                            GitHub Connected Successfully!
+                        </p>
+                        <p className="mt-1 text-xs text-slate-400">
+                            Your GitHub account is now connected to CodeVanta.
+                        </p>
+                    </div>
+
+                    <button
+                        onClick={() => setShowGitHubConnected(false)}
+                        className="ml-2 rounded-lg p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
+                        aria-label="Dismiss notification"
+                    >
+                        <X className="h-4 w-4" />
+                    </button>
+                </div>
+            )}
 
             {isSidebarOpen && (
                 <button
