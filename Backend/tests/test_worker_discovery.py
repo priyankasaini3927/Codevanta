@@ -5,7 +5,18 @@ from __future__ import annotations
 from datetime import datetime
 
 import pytest
-from app.core.job_lifecycle import MAX_ATTEMPTS
+from app.core.job_lifecycle import (
+    JOB_KIND_MARKER,
+    JOB_STATUS_CANCELLED,
+    JOB_STATUS_COMPLETED,
+    JOB_STATUS_EXHAUSTED,
+    JOB_STATUS_FAILED,
+    JOB_STATUS_RUNNING,
+    JOB_STATUS_SUCCEEDED,
+    MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
+    MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+    MAX_ATTEMPTS,
+)
 from app.models.job import Job
 from app.worker.discovery import discover_executable_jobs
 from sqlalchemy import create_engine, func, select
@@ -86,6 +97,28 @@ def _make_non_eligible_future_job() -> Job:
         max_attempts=3,
         available_at=datetime(2026, 1, 2, 0, 0, 0),
         idempotency_key="discovery-empty-1",
+    )
+
+
+def _make_marker_job(
+    *,
+    job_id: str,
+    job_type: str = MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+    available_at: datetime,
+    attempts: int = 0,
+    max_attempts: int = 3,
+    idempotency_key: str | None = None,
+) -> Job:
+    return Job(
+        id=job_id,
+        job_kind=JOB_KIND_MARKER,
+        job_type=job_type,
+        payload={},
+        status=JOB_STATUS_COMPLETED,
+        attempts=attempts,
+        max_attempts=max_attempts,
+        available_at=available_at,
+        idempotency_key=idempotency_key or f"marker-{job_id}",
     )
 
 
@@ -495,3 +528,139 @@ def test_discover_is_read_only_and_does_not_mutate_persisted_jobs(db: Session) -
     assert persisted.worker_heartbeat_at is None
     assert persisted.last_error is None
     assert persisted.error_code is None
+
+
+def test_discover_excludes_valid_marker_jobs(db: Session) -> None:
+    now = datetime(2026, 1, 1, 0, 0, 0)
+    db.add_all(
+        [
+            _make_marker_job(
+                job_id="50000000-0000-4000-8000-000000000001",
+                job_type=MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+                available_at=now,
+                idempotency_key="github-webhook:delivery-1",
+            ),
+            _make_marker_job(
+                job_id="50000000-0000-4000-8000-000000000002",
+                job_type=MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
+                available_at=now,
+                idempotency_key="github-installation-claim:42",
+            ),
+            _make_job(
+                job_id="50000000-0000-4000-8000-000000000003",
+                job_type="repo_snapshot_sync",
+                available_at=now,
+            ),
+        ]
+    )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now)
+
+    assert _ids(result) == ["50000000-0000-4000-8000-000000000003"]
+
+
+def test_discover_excludes_non_queued_executable_statuses(db: Session) -> None:
+    now = datetime(2026, 1, 1, 0, 0, 0)
+    ineligible_statuses = [
+        JOB_STATUS_RUNNING,
+        JOB_STATUS_SUCCEEDED,
+        JOB_STATUS_FAILED,
+        JOB_STATUS_CANCELLED,
+        JOB_STATUS_EXHAUSTED,
+    ]
+    for index, status in enumerate(ineligible_statuses, start=1):
+        db.add(
+            _make_job(
+                job_id=f"60000000-0000-4000-8000-{index:012d}",
+                status=status,
+                available_at=now,
+            )
+        )
+    db.add(
+        _make_job(
+            job_id="60000000-0000-4000-8000-000000000099",
+            status="queued",
+            available_at=now,
+        )
+    )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now)
+
+    assert _ids(result) == ["60000000-0000-4000-8000-000000000099"]
+
+
+def test_discover_excludes_exhausted_attempt_budget(db: Session) -> None:
+    now = datetime(2026, 1, 1, 0, 0, 0)
+    db.add_all(
+        [
+            _make_job(
+                job_id="70000000-0000-4000-8000-000000000001",
+                available_at=now,
+                attempts=3,
+                max_attempts=3,
+            ),
+            _make_job(
+                job_id="70000000-0000-4000-8000-000000000002",
+                available_at=now,
+                attempts=2,
+                max_attempts=3,
+            ),
+        ]
+    )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now)
+
+    assert _ids(result) == ["70000000-0000-4000-8000-000000000002"]
+
+
+def test_discover_excludes_future_scheduled_jobs(db: Session) -> None:
+    now = datetime(2026, 1, 1, 0, 0, 0)
+    db.add_all(
+        [
+            _make_job(
+                job_id="80000000-0000-4000-8000-000000000001",
+                available_at=datetime(2026, 1, 1, 0, 0, 1),
+            ),
+            _make_job(
+                job_id="80000000-0000-4000-8000-000000000002",
+                available_at=now,
+            ),
+        ]
+    )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now)
+
+    assert _ids(result) == ["80000000-0000-4000-8000-000000000002"]
+
+
+def test_discover_excludes_markers_even_when_other_fields_resemble_eligible_jobs(
+    db: Session,
+) -> None:
+    now = datetime(2026, 1, 1, 0, 0, 0)
+    # Markers must remain valid marker rows (kind/type/status contract), but
+    # their timestamps/attempt budget can otherwise look eligible.
+    db.add(
+        _make_marker_job(
+            job_id="90000000-0000-4000-8000-000000000001",
+            job_type=MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+            available_at=now,
+            attempts=0,
+            max_attempts=3,
+            idempotency_key="github-webhook:delivery-lookalike",
+        )
+    )
+    db.add(
+        _make_job(
+            job_id="90000000-0000-4000-8000-000000000002",
+            available_at=now,
+        )
+    )
+    db.commit()
+
+    result = discover_executable_jobs(db, now=now)
+
+    assert _ids(result) == ["90000000-0000-4000-8000-000000000002"]
