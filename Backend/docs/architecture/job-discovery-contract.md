@@ -2,9 +2,9 @@
 
 ## Purpose
 
-This document defines the eligibility contract for discovering pending executable jobs.
+This document defines the contract for discovering pending executable jobs.
 
-It is a design contract for future worker discovery code. No executable-job discovery, claim, worker loop, or dispatch implementation exists in the repository at the time of this document.
+Executable-job discovery is implemented in `app/worker/discovery.py` as a read-only query. Atomic claiming, lease acquisition/renewal, retry scheduling, reaper/recovery, worker loop, and dispatch remain unimplemented.
 
 The authoritative lifecycle definitions remain in `app/core/job_lifecycle.py`. Database-level job invariants remain in `app/models/job.py` and the job migrations. This document does not introduce new lifecycle constants.
 
@@ -72,6 +72,19 @@ This ordering ensures:
 
 Discovery must not use priority scheduling or additional ordering fields.
 
+## Batch size limits
+
+Discovery applies bounded batch-size validation:
+
+- Default discovery limit: `10`.
+- Minimum accepted limit: `1`.
+- Maximum accepted limit: `100`.
+- Both boundaries are inclusive.
+- Boolean and non-integer inputs raise `TypeError`.
+- Values below `1` or above `100` raise `ValueError`.
+- The validated limit is applied to the SQL query.
+- Batch-size validation does not change job state.
+
 ## Boundaries
 
 - Discovery is read-only.
@@ -89,4 +102,11 @@ A running job whose lease has expired is still `running` until a separate recove
 
 ## Current implementation status
 
-The repository currently provides lifecycle validation, job persistence constraints, enqueue behavior, and worker contract/registry foundations. It does not implement a discovery query/module, atomic claiming, lease acquisition/renewal, retry scheduling, reaper/recovery, or worker dispatch.
+The repository currently provides lifecycle validation, job persistence constraints, enqueue behavior, worker contract/registry foundations, and an executable-job discovery query in `app/worker/discovery.py`.
+
+The implemented discovery query:
+
+- Performs read-only pending executable-job selection.
+- Supports optional filtering by registered executable job type.
+
+Atomic claiming, lease acquisition/renewal, retry scheduling, reaper/recovery, and worker dispatch remain unimplemented.
