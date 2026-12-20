@@ -55,6 +55,7 @@ BARRIER_TIMEOUT_SECONDS = 10
 TASK_TIMEOUT_SECONDS = 30
 LOCK_WAIT_TIMEOUT_SECONDS = 10
 CONCURRENT_WORKER_IDS = ("mysql-worker-a", "mysql-worker-b")
+WorkerResult = tuple[str, list[ClaimedJob], str | None, int | None]
 
 IMMUTABLE_CLAIM_FIELDS = (
     "job_kind",
@@ -217,6 +218,23 @@ def _assert_repeatable_read(engine) -> None:
     assert isolation == "REPEATABLE-READ"
 
 
+def _assert_innodb_jobs_table(engine) -> None:
+    with engine.connect() as connection:
+        engine_name = connection.execute(
+            text(
+                "SELECT ENGINE FROM information_schema.tables "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'jobs'"
+            )
+        ).scalar_one_or_none()
+        connection.rollback()
+    if engine_name is None:
+        pytest.fail("jobs table was not found in information_schema.tables")
+    if str(engine_name) != "InnoDB":
+        pytest.fail(
+            f"jobs table must use the InnoDB storage engine, found {engine_name!r}"
+        )
+
+
 @contextmanager
 def _barrier_after_discovery(engine, on_discovery):
     """Hold both claimers until each has completed the discovery SELECT.
@@ -262,38 +280,54 @@ def _claim_worker(
     *,
     worker_id: str,
     index: int,
-    results: dict[int, tuple[str, list[ClaimedJob], str | None]],
+    results: dict[int, WorkerResult],
     results_lock: threading.Lock,
 ) -> None:
     session_factory = _session_factory(engine)
     with session_factory() as session:
+        connection_id: int | None = None
         try:
-            session.execute(
+            connection = session.connection()
+            connection.execute(
                 text(
                     f"SET SESSION innodb_lock_wait_timeout = "
                     f"{LOCK_WAIT_TIMEOUT_SECONDS}"
                 )
             )
-            claimed = claim_executable_jobs(session, _request(worker_id=worker_id))
+            connection_id = int(
+                connection.execute(text("SELECT CONNECTION_ID()")).scalar_one()
+            )
+            dbapi_connection = connection.connection.dbapi_connection
+
+            claim_session = session
+            claimed = claim_executable_jobs(
+                claim_session, _request(worker_id=worker_id)
+            )
+            assert session is claim_session
+
+            after_connection = session.connection()
+            assert after_connection.connection.dbapi_connection is dbapi_connection
+            after_connection_id = int(
+                after_connection.execute(text("SELECT CONNECTION_ID()")).scalar_one()
+            )
+            assert after_connection_id == connection_id
+
             session.commit()
             with results_lock:
-                results[index] = ("ok", claimed, None)
+                results[index] = ("ok", claimed, None, connection_id)
         except Exception as exc:  # noqa: BLE001 - every worker transaction must terminate
             session.rollback()
             with results_lock:
-                results[index] = ("error", [], type(exc).__name__)
+                results[index] = ("error", [], type(exc).__name__, connection_id)
 
 
 def _run_concurrent_claims(
     engine, worker_ids: tuple[str, str]
-) -> tuple[
-    dict[int, tuple[str, list[ClaimedJob], str | None]],
-    list[str],
-    list[tuple[str, int]],
-]:
+) -> tuple[dict[int, WorkerResult], list[str], list[tuple[str, int]]]:
+    _assert_innodb_jobs_table(engine)
     _assert_repeatable_read(engine)
 
-    results: dict[int, tuple[str, list[ClaimedJob], str | None]] = {}
+    results: dict[int, WorkerResult] = {}
     results_lock = threading.Lock()
     events: list[str] = []
     updates: list[tuple[str, int]] = []
@@ -685,7 +719,14 @@ def test_claim_mysql_two_concurrent_claimers_one_winner(mysql_engine) -> None:
     )
 
     assert set(results) == {0, 1}
-    assert all(status == "ok" for status, _, _ in results.values()), results
+    assert all(status == "ok" for status, _, _, _ in results.values()), results
+
+    connection_ids = [results[index][3] for index in (0, 1)]
+    assert all(
+        isinstance(connection_id, int) and connection_id > 0
+        for connection_id in connection_ids
+    ), connection_ids
+    assert connection_ids[0] != connection_ids[1]
 
     claims = [results[index][1] for index in (0, 1)]
     assert sorted(len(claim) for claim in claims) == [0, 1]
