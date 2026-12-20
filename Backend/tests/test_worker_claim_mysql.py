@@ -19,10 +19,6 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 import pytest
-from sqlalchemy import event, select, text, update
-from sqlalchemy.engine import Connection
-from sqlalchemy.orm import Session, sessionmaker
-
 from app.core.job_lifecycle import (
     JOB_KIND_EXECUTABLE,
     JOB_STATUS_CANCELLED,
@@ -37,6 +33,9 @@ from app.worker.claim import ValidatedClaimRequest, validate_claim_request
 from app.worker.claim_service import claim_executable_jobs
 from app.worker.contracts import ClaimedJob
 from app.worker.discovery import DEFAULT_DISCOVERY_LIMIT, discover_executable_jobs
+from sqlalchemy import event, select, text, update
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import Session, sessionmaker
 from tests.mysql_test_support import (
     create_scratch_engine,
     mysql_scratch_url,
@@ -726,6 +725,114 @@ def _claim_after_attempt_budget_exhausted(
     return claimed, events, updates, external_rowcount
 
 
+def _claim_after_job_type_change(
+    engine,
+    *,
+    job_id: str,
+    original_job_type: str,
+    changed_job_type: str,
+) -> tuple[list[ClaimedJob], list[str], list[tuple[str, int]], int | None]:
+    events: list[str] = []
+    updates: list[tuple[str, int]] = []
+    events_lock = threading.Lock()
+    discovery_event = threading.Event()
+    proceed_event = threading.Event()
+    external_in_progress = threading.Event()
+    discovery_seen = False
+    external_committed = False
+    external_rowcount: int | None = None
+
+    def record(kind: str) -> None:
+        with events_lock:
+            events.append(kind)
+
+    def after_cursor_execute(
+        _connection,
+        _cursor,
+        statement,
+        _parameters,
+        _context,
+        _executemany,
+    ) -> None:
+        nonlocal discovery_seen
+        if external_in_progress.is_set():
+            return
+
+        sql = str(statement).lstrip()
+        sql_lower = sql.lower()
+        if (
+            not discovery_seen
+            and sql_lower.startswith("select")
+            and "jobs" in sql_lower
+            and "available_at" in sql_lower
+            and "status" in sql_lower
+            and "attempts" in sql_lower
+        ):
+            discovery_seen = True
+            record("discovery")
+            discovery_event.set()
+            if not proceed_event.wait(timeout=TASK_TIMEOUT_SECONDS):
+                raise RuntimeError("timed out waiting for external update")
+            return
+
+        if sql.upper().startswith("UPDATE JOBS"):
+            rowcount = int(_cursor.rowcount) if _cursor.rowcount is not None else -1
+            record("update")
+            with events_lock:
+                updates.append((sql.upper(), rowcount))
+
+    event.listen(engine, "after_cursor_execute", after_cursor_execute)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(_claim_once, engine)
+            try:
+                if not discovery_event.wait(timeout=TASK_TIMEOUT_SECONDS):
+                    raise AssertionError("claim discovery SELECT was not intercepted")
+
+                external_in_progress.set()
+                try:
+                    with _session_factory(engine)() as external_session:
+                        connection = external_session.connection()
+                        before = _row_state(connection, job_id)
+                        assert before is not None
+                        assert before["status"] == JOB_STATUS_QUEUED
+                        assert before["job_type"] == original_job_type
+                        assert before["attempts"] == 0
+
+                        result = connection.execute(
+                            update(Job.__table__)
+                            .where(
+                                Job.__table__.c.id == job_id,
+                                Job.__table__.c.status == JOB_STATUS_QUEUED,
+                                Job.__table__.c.job_type == original_job_type,
+                            )
+                            .values(job_type=changed_job_type)
+                        )
+                        external_rowcount = int(result.rowcount)
+                        record("external_update")
+                        if external_rowcount != 1:
+                            raise AssertionError(
+                                "external job-type update did not "
+                                "affect exactly one row"
+                            )
+                        external_session.commit()
+                    external_committed = True
+                finally:
+                    external_in_progress.clear()
+                    record(
+                        "external_commit" if external_committed else "external_rollback"
+                    )
+                    proceed_event.set()
+
+                claimed = future.result(timeout=TASK_TIMEOUT_SECONDS)
+            finally:
+                proceed_event.set()
+    finally:
+        event.remove(engine, "after_cursor_execute", after_cursor_execute)
+
+    return claimed, events, updates, external_rowcount
+
+
 def test_claim_mysql_successful_claim_sets_running_and_preserves_legacy_locks(
     mysql_engine,
 ) -> None:
@@ -1335,3 +1442,80 @@ def test_claim_mysql_revalidates_attempt_budget_after_discovery(mysql_engine) ->
     assert state["started_at"] is None
     assert state["locked_at"] is None
     assert state["locked_by"] is None
+
+
+def test_claim_mysql_revalidates_job_type_after_discovery(mysql_engine) -> None:
+    job_id = "b0000000-0000-4000-8000-000000000001"
+    original_job_type = "analysis_run"
+    changed_job_type = "repo_snapshot_sync"
+    _seed_jobs(
+        mysql_engine,
+        [
+            _make_job(
+                job_id=job_id,
+                job_type=original_job_type,
+                available_at=NOW - timedelta(seconds=1),
+            )
+        ],
+    )
+    before = _fresh_row_state(mysql_engine, job_id)
+    assert before is not None
+    assert before["status"] == JOB_STATUS_QUEUED
+    assert before["job_type"] == original_job_type
+    assert before["attempts"] == 0
+    assert before["lease_token"] is None
+
+    claimed, events, updates, external_rowcount = _claim_after_job_type_change(
+        mysql_engine,
+        job_id=job_id,
+        original_job_type=original_job_type,
+        changed_job_type=changed_job_type,
+    )
+
+    assert external_rowcount == 1
+    assert claimed == []
+
+    assert events.count("discovery") == 1
+    assert events.count("external_update") == 1
+    assert events.count("external_commit") == 1
+    assert events.count("update") == 1
+    assert "external_rollback" not in events
+
+    discovery_index = events.index("discovery")
+    external_update_index = events.index("external_update")
+    external_commit_index = events.index("external_commit")
+    update_index = events.index("update")
+    assert discovery_index < external_update_index < external_commit_index < update_index
+
+    assert len(updates) == 1
+    sql, rowcount = updates[0]
+    assert rowcount == 0
+    assert "JOBS.JOB_TYPE =" in sql
+    assert "FOR UPDATE" not in sql
+    assert "SKIP LOCKED" not in sql
+
+    state = _fresh_row_state(mysql_engine, job_id)
+    assert state is not None
+    assert state["status"] == JOB_STATUS_QUEUED
+    assert state["job_type"] == changed_job_type
+    assert state["attempts"] == before["attempts"]
+    assert state["lease_token"] == before["lease_token"]
+    assert state["lease_expires_at"] == before["lease_expires_at"]
+    assert state["started_at"] == before["started_at"]
+    assert state["locked_at"] == before["locked_at"]
+    assert state["locked_by"] == before["locked_by"]
+    assert state["lease_token"] is None
+    assert state["lease_expires_at"] is None
+    assert state["started_at"] is None
+    assert state["locked_at"] is None
+    assert state["locked_by"] is None
+
+    # Only the external job_type update (and its automatic updated_at refresh)
+    # changed the persisted row; the claim service must not have written it.
+    before_remaining = dict(before)
+    after_remaining = dict(state)
+    before_remaining.pop("job_type")
+    after_remaining.pop("job_type")
+    before_remaining.pop("updated_at", None)
+    after_remaining.pop("updated_at", None)
+    assert after_remaining == before_remaining

@@ -72,6 +72,7 @@ def _claim_statement(
             _TABLE.c.id == candidate.id,
             _TABLE.c.job_kind == JOB_KIND_EXECUTABLE,
             _TABLE.c.job_type.in_(_EXECUTABLE_TYPES_SQL),
+            _TABLE.c.job_type == candidate.job_type,
             _TABLE.c.status == JOB_STATUS_QUEUED,
             _TABLE.c.available_at <= now,
             _TABLE.c.attempts < _TABLE.c.max_attempts,
