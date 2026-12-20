@@ -1,0 +1,518 @@
+"""Opt-in real MySQL integration tests for atomic executable job claiming.
+
+These tests exercise ``claim_executable_jobs`` against an isolated
+``codevanta_enqueue_test_*`` scratch database. They never fall back to the
+application database, never print the configured URL, and skip when
+``CODEVANTA_TEST_MYSQL_URL`` is not set.
+
+All compared datetimes are naive UTC with microsecond=0 because MySQL DATETIME
+has second precision. Persisted state is read with Core SELECT so stale ORM
+identity-map entries cannot mask the claim UPDATE.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from uuid import UUID
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.job_lifecycle import (
+    JOB_KIND_EXECUTABLE,
+    JOB_STATUS_CANCELLED,
+    JOB_STATUS_EXHAUSTED,
+    JOB_STATUS_FAILED,
+    JOB_STATUS_QUEUED,
+    JOB_STATUS_RUNNING,
+    JOB_STATUS_SUCCEEDED,
+)
+from app.models.job import Job
+from app.worker.claim import ValidatedClaimRequest, validate_claim_request
+from app.worker.claim_service import claim_executable_jobs
+from app.worker.contracts import ClaimedJob
+from app.worker.discovery import DEFAULT_DISCOVERY_LIMIT
+from tests.mysql_test_support import (
+    create_scratch_engine,
+    mysql_scratch_url,
+    reset_scratch_database,
+)
+
+CLAIM_DB_PREFIX = "codevanta_enqueue_test_"
+NOW = datetime(2026, 1, 1, 12, 0, 0)
+LEASE_SECONDS = 300
+WORKER_ID = "mysql-worker-01"
+REPO_ID = "22222222-2222-4222-8222-222222222222"
+COMMIT_SHA = "a" * 40
+LEGACY_LOCKED_AT = datetime(2026, 1, 1, 11, 0, 0)
+LEGACY_LOCKED_BY = "legacy-marker-owner"
+
+IMMUTABLE_CLAIM_FIELDS = (
+    "job_kind",
+    "job_type",
+    "payload",
+    "available_at",
+    "locked_at",
+    "locked_by",
+    "worker_heartbeat_at",
+    "completed_at",
+    "last_error",
+    "error_code",
+    "idempotency_key",
+    "created_at",
+)
+
+
+@pytest.fixture
+def mysql_engine():
+    url = mysql_scratch_url(allowed_prefixes=(CLAIM_DB_PREFIX,))
+    engine = create_scratch_engine(
+        url,
+        pool_size=2,
+        max_overflow=0,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+    )
+    try:
+        reset_scratch_database(engine)
+        Job.__table__.create(engine)
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def _session_factory(engine, *, autoflush: bool = False) -> sessionmaker[Session]:
+    return sessionmaker(
+        bind=engine,
+        autoflush=autoflush,
+        autocommit=False,
+        expire_on_commit=False,
+    )
+
+
+def _request(
+    *,
+    now: datetime = NOW,
+    worker_id: str = WORKER_ID,
+    lease_seconds: int = LEASE_SECONDS,
+    limit: int = DEFAULT_DISCOVERY_LIMIT,
+    job_type: str | None = None,
+) -> ValidatedClaimRequest:
+    return validate_claim_request(
+        now,
+        worker_id=worker_id,
+        lease_seconds=lease_seconds,
+        limit=limit,
+        job_type=job_type,
+    )
+
+
+def _payload_for(job_type: str) -> dict[str, str]:
+    if job_type == "analysis_run":
+        return {"repository_id": REPO_ID, "commit_sha": COMMIT_SHA}
+    return {"repository_id": REPO_ID}
+
+
+def _make_job(
+    *,
+    job_id: str,
+    job_type: str = "repo_snapshot_sync",
+    status: str = JOB_STATUS_QUEUED,
+    available_at: datetime = NOW,
+    attempts: int = 0,
+    max_attempts: int = 3,
+    locked_at: datetime | None = None,
+    locked_by: str | None = None,
+    idempotency_key: str | None = None,
+) -> Job:
+    return Job(
+        id=job_id,
+        job_kind=JOB_KIND_EXECUTABLE,
+        job_type=job_type,
+        payload=_payload_for(job_type),
+        status=status,
+        attempts=attempts,
+        max_attempts=max_attempts,
+        available_at=available_at,
+        locked_at=locked_at,
+        locked_by=locked_by,
+        idempotency_key=idempotency_key or f"claim-mysql-{job_id}",
+    )
+
+
+def _seed_jobs(engine, jobs: list[Job]) -> None:
+    with _session_factory(engine)() as session:
+        session.add_all(jobs)
+        session.commit()
+
+
+def _row_state(
+    executor: Session | Connection, job_id: str
+) -> dict[str, object] | None:
+    table = Job.__table__
+    row = executor.execute(
+        select(
+            table.c.id,
+            table.c.job_kind,
+            table.c.job_type,
+            table.c.payload,
+            table.c.status,
+            table.c.attempts,
+            table.c.max_attempts,
+            table.c.available_at,
+            table.c.locked_at,
+            table.c.locked_by,
+            table.c.lease_token,
+            table.c.lease_expires_at,
+            table.c.started_at,
+            table.c.worker_heartbeat_at,
+            table.c.completed_at,
+            table.c.last_error,
+            table.c.error_code,
+            table.c.idempotency_key,
+            table.c.created_at,
+            table.c.updated_at,
+        ).where(table.c.id == job_id)
+    ).one_or_none()
+    return dict(row._mapping) if row is not None else None
+
+
+def _fresh_row_state(engine, job_id: str) -> dict[str, object] | None:
+    with engine.connect() as connection:
+        state = _row_state(connection, job_id)
+        connection.rollback()
+    return state
+
+
+def _claimed_ids(claimed: list[ClaimedJob]) -> list[str]:
+    return [job.job_id for job in claimed]
+
+
+def _assert_utc_second_precision(value: datetime) -> None:
+    assert value.tzinfo is None
+    assert value.microsecond == 0
+
+
+def _assert_canonical_uuid4(value: str) -> None:
+    parsed = UUID(value)
+    assert str(parsed) == value
+    assert parsed.version == 4
+
+
+def test_claim_mysql_successful_claim_sets_running_and_preserves_legacy_locks(
+    mysql_engine,
+) -> None:
+    job_id = "10000000-0000-4000-8000-000000000001"
+    _seed_jobs(
+        mysql_engine,
+        [
+            _make_job(
+                job_id=job_id,
+                locked_at=LEGACY_LOCKED_AT,
+                locked_by=LEGACY_LOCKED_BY,
+            )
+        ],
+    )
+    before = _fresh_row_state(mysql_engine, job_id)
+    assert before is not None
+    assert before["status"] == JOB_STATUS_QUEUED
+    assert before["attempts"] == 0
+
+    with _session_factory(mysql_engine)() as session:
+        claimed = claim_executable_jobs(session, _request())
+        assert len(claimed) == 1
+        in_transaction = _row_state(session, job_id)
+        assert in_transaction is not None
+        assert in_transaction["status"] == JOB_STATUS_RUNNING
+        assert in_transaction["attempts"] == 1
+        session.commit()
+
+    after = _fresh_row_state(mysql_engine, job_id)
+    assert after is not None
+    item = claimed[0]
+    assert isinstance(item, ClaimedJob)
+    assert item.job_id == job_id
+    assert item.job_type == "repo_snapshot_sync"
+    assert item.attempts == 1
+    assert item.max_attempts == 3
+
+    assert after["status"] == JOB_STATUS_RUNNING
+    assert after["attempts"] == 1
+    assert after["started_at"] == NOW
+    assert after["lease_expires_at"] == NOW + timedelta(seconds=LEASE_SECONDS)
+    assert after["lease_token"] == item.lease_token
+    _assert_canonical_uuid4(str(after["lease_token"]))
+
+    assert after["locked_at"] == LEGACY_LOCKED_AT
+    assert after["locked_by"] == LEGACY_LOCKED_BY
+    for field in IMMUTABLE_CLAIM_FIELDS:
+        assert after[field] == before[field], field
+
+
+def test_claim_mysql_attempt_budget_allows_only_one_claim(mysql_engine) -> None:
+    job_id = "10000000-0000-4000-8000-000000000002"
+    _seed_jobs(mysql_engine, [_make_job(job_id=job_id, attempts=0, max_attempts=3)])
+
+    with _session_factory(mysql_engine)() as session:
+        first = claim_executable_jobs(session, _request())
+        assert len(first) == 1
+        session.commit()
+
+    with _session_factory(mysql_engine)() as session:
+        second = claim_executable_jobs(session, _request())
+        assert second == []
+        session.rollback()
+
+    state = _fresh_row_state(mysql_engine, job_id)
+    assert state is not None
+    assert state["status"] == JOB_STATUS_RUNNING
+    assert state["attempts"] == 1
+    assert state["lease_token"] == first[0].lease_token
+
+
+def test_claim_mysql_lease_values_use_utc_second_precision(mysql_engine) -> None:
+    job_id = "10000000-0000-4000-8000-000000000003"
+    now = datetime(2026, 2, 3, 4, 5, 6)
+    lease_seconds = 90
+    expiry = now + timedelta(seconds=lease_seconds)
+    _seed_jobs(mysql_engine, [_make_job(job_id=job_id, available_at=now)])
+
+    with _session_factory(mysql_engine)() as session:
+        claimed = claim_executable_jobs(
+            session, _request(now=now, lease_seconds=lease_seconds)
+        )
+        assert len(claimed) == 1
+        session.commit()
+
+    state = _fresh_row_state(mysql_engine, job_id)
+    assert state is not None
+    item = claimed[0]
+
+    _assert_utc_second_precision(now)
+    _assert_utc_second_precision(expiry)
+    _assert_utc_second_precision(item.lease_expires_at)
+    _assert_utc_second_precision(item.started_at or now)
+    _assert_utc_second_precision(state["lease_expires_at"])
+    _assert_utc_second_precision(state["started_at"])
+
+    assert item.lease_expires_at == expiry
+    assert item.started_at == now
+    assert item.available_at == now
+    _assert_canonical_uuid4(item.lease_token)
+
+    assert state["lease_token"] == item.lease_token
+    assert state["lease_expires_at"] == expiry
+    assert state["started_at"] == now
+    assert state["available_at"] == now
+
+
+def test_claim_mysql_skips_future_exhausted_and_non_queued_jobs(
+    mysql_engine,
+) -> None:
+    eligible_id = "30000000-0000-4000-8000-000000000001"
+    future_id = "30000000-0000-4000-8000-000000000002"
+    exhausted_id = "30000000-0000-4000-8000-000000000003"
+    running_id = "30000000-0000-4000-8000-000000000004"
+    succeeded_id = "30000000-0000-4000-8000-000000000005"
+    failed_id = "30000000-0000-4000-8000-000000000006"
+    cancelled_id = "30000000-0000-4000-8000-000000000007"
+    exhausted_status_id = "30000000-0000-4000-8000-000000000008"
+
+    _seed_jobs(
+        mysql_engine,
+        [
+            _make_job(
+                job_id=eligible_id,
+                available_at=NOW - timedelta(seconds=1),
+            ),
+            _make_job(job_id=future_id, available_at=NOW + timedelta(seconds=60)),
+            _make_job(job_id=exhausted_id, attempts=3, max_attempts=3),
+            _make_job(job_id=running_id, status=JOB_STATUS_RUNNING, attempts=1),
+            _make_job(job_id=succeeded_id, status=JOB_STATUS_SUCCEEDED, attempts=1),
+            _make_job(job_id=failed_id, status=JOB_STATUS_FAILED, attempts=1),
+            _make_job(job_id=cancelled_id, status=JOB_STATUS_CANCELLED, attempts=1),
+            _make_job(
+                job_id=exhausted_status_id,
+                status=JOB_STATUS_EXHAUSTED,
+                attempts=3,
+                max_attempts=3,
+            ),
+        ],
+    )
+
+    before = {
+        job_id: _fresh_row_state(mysql_engine, job_id)
+        for job_id in (
+            future_id,
+            exhausted_id,
+            running_id,
+            succeeded_id,
+            failed_id,
+            cancelled_id,
+            exhausted_status_id,
+        )
+    }
+
+    with _session_factory(mysql_engine)() as session:
+        claimed = claim_executable_jobs(session, _request())
+        assert _claimed_ids(claimed) == [eligible_id]
+        session.commit()
+
+    for job_id, before_state in before.items():
+        after_state = _fresh_row_state(mysql_engine, job_id)
+        assert before_state is not None
+        assert after_state is not None
+        assert after_state["status"] == before_state["status"]
+        assert after_state["attempts"] == before_state["attempts"]
+        assert after_state["lease_token"] is None
+        assert after_state["started_at"] is None
+
+    eligible_state = _fresh_row_state(mysql_engine, eligible_id)
+    assert eligible_state is not None
+    assert eligible_state["status"] == JOB_STATUS_RUNNING
+    assert eligible_state["attempts"] == 1
+
+
+def test_claim_mysql_job_type_filter_claims_only_selected_type(
+    mysql_engine,
+) -> None:
+    analysis_id = "40000000-0000-4000-8000-000000000001"
+    repo_id = "40000000-0000-4000-8000-000000000002"
+    _seed_jobs(
+        mysql_engine,
+        [
+            _make_job(
+                job_id=analysis_id,
+                job_type="analysis_run",
+                available_at=NOW - timedelta(seconds=2),
+            ),
+            _make_job(
+                job_id=repo_id,
+                available_at=NOW - timedelta(seconds=1),
+            ),
+        ],
+    )
+
+    with _session_factory(mysql_engine)() as session:
+        claimed = claim_executable_jobs(
+            session, _request(job_type="analysis_run")
+        )
+        assert _claimed_ids(claimed) == [analysis_id]
+        assert claimed[0].job_type == "analysis_run"
+        session.commit()
+
+    analysis_state = _fresh_row_state(mysql_engine, analysis_id)
+    repo_state = _fresh_row_state(mysql_engine, repo_id)
+    assert analysis_state is not None
+    assert repo_state is not None
+    assert analysis_state["status"] == JOB_STATUS_RUNNING
+    assert analysis_state["attempts"] == 1
+    assert repo_state["status"] == JOB_STATUS_QUEUED
+    assert repo_state["attempts"] == 0
+    assert repo_state["lease_token"] is None
+
+
+def test_claim_mysql_changes_are_visible_in_caller_transaction_and_after_commit(
+    mysql_engine,
+) -> None:
+    job_id = "50000000-0000-4000-8000-000000000001"
+    _seed_jobs(mysql_engine, [_make_job(job_id=job_id)])
+
+    with _session_factory(mysql_engine)() as session:
+        claimed = claim_executable_jobs(session, _request())
+        assert len(claimed) == 1
+
+        in_transaction = _row_state(session, job_id)
+        assert in_transaction is not None
+        assert in_transaction["status"] == JOB_STATUS_RUNNING
+        assert in_transaction["attempts"] == 1
+
+        outside = _fresh_row_state(mysql_engine, job_id)
+        assert outside is not None
+        assert outside["status"] == JOB_STATUS_QUEUED
+        assert outside["attempts"] == 0
+        assert outside["lease_token"] is None
+
+        session.commit()
+
+    committed = _fresh_row_state(mysql_engine, job_id)
+    assert committed is not None
+    assert committed["status"] == JOB_STATUS_RUNNING
+    assert committed["attempts"] == 1
+    assert committed["lease_token"] == claimed[0].lease_token
+
+
+def test_claim_mysql_caller_rollback_restores_original_row(mysql_engine) -> None:
+    job_id = "50000000-0000-4000-8000-000000000002"
+    _seed_jobs(mysql_engine, [_make_job(job_id=job_id)])
+
+    with _session_factory(mysql_engine)() as session:
+        claimed = claim_executable_jobs(session, _request())
+        assert len(claimed) == 1
+        in_transaction = _row_state(session, job_id)
+        assert in_transaction is not None
+        assert in_transaction["status"] == JOB_STATUS_RUNNING
+        assert in_transaction["attempts"] == 1
+        session.rollback()
+
+    restored = _fresh_row_state(mysql_engine, job_id)
+    assert restored is not None
+    assert restored["status"] == JOB_STATUS_QUEUED
+    assert restored["attempts"] == 0
+    assert restored["lease_token"] is None
+    assert restored["lease_expires_at"] is None
+    assert restored["started_at"] is None
+
+
+def test_claim_mysql_respects_discovery_order_and_requested_limit(
+    mysql_engine,
+) -> None:
+    third_id = "60000000-0000-4000-8000-000000000003"
+    first_id = "60000000-0000-4000-8000-000000000001"
+    second_id = "60000000-0000-4000-8000-000000000002"
+    fourth_id = "60000000-0000-4000-8000-000000000004"
+
+    _seed_jobs(
+        mysql_engine,
+        [
+            _make_job(
+                job_id=third_id,
+                available_at=NOW - timedelta(seconds=3),
+            ),
+            _make_job(
+                job_id=first_id,
+                available_at=NOW - timedelta(seconds=2),
+            ),
+            _make_job(
+                job_id=second_id,
+                available_at=NOW - timedelta(seconds=1),
+            ),
+            _make_job(job_id=fourth_id, available_at=NOW),
+        ],
+    )
+
+    with _session_factory(mysql_engine)() as session:
+        claimed = claim_executable_jobs(session, _request(limit=2))
+        assert _claimed_ids(claimed) == [third_id, first_id]
+        session.commit()
+
+    claimed_states = [
+        _fresh_row_state(mysql_engine, third_id),
+        _fresh_row_state(mysql_engine, first_id),
+    ]
+    unclaimed_states = [
+        _fresh_row_state(mysql_engine, second_id),
+        _fresh_row_state(mysql_engine, fourth_id),
+    ]
+
+    for state in claimed_states:
+        assert state is not None
+        assert state["status"] == JOB_STATUS_RUNNING
+        assert state["attempts"] == 1
+    for state in unclaimed_states:
+        assert state is not None
+        assert state["status"] == JOB_STATUS_QUEUED
+        assert state["attempts"] == 0
+        assert state["lease_token"] is None
