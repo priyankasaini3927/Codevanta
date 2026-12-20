@@ -12,11 +12,14 @@ identity-map entries cannot mask the claim UPDATE.
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from uuid import UUID
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -48,6 +51,10 @@ REPO_ID = "22222222-2222-4222-8222-222222222222"
 COMMIT_SHA = "a" * 40
 LEGACY_LOCKED_AT = datetime(2026, 1, 1, 11, 0, 0)
 LEGACY_LOCKED_BY = "legacy-marker-owner"
+BARRIER_TIMEOUT_SECONDS = 10
+TASK_TIMEOUT_SECONDS = 30
+LOCK_WAIT_TIMEOUT_SECONDS = 10
+CONCURRENT_WORKER_IDS = ("mysql-worker-a", "mysql-worker-b")
 
 IMMUTABLE_CLAIM_FIELDS = (
     "job_kind",
@@ -199,6 +206,153 @@ def _assert_canonical_uuid4(value: str) -> None:
     parsed = UUID(value)
     assert str(parsed) == value
     assert parsed.version == 4
+
+
+def _assert_repeatable_read(engine) -> None:
+    with engine.connect() as connection:
+        isolation = str(
+            connection.execute(text("SELECT @@transaction_isolation")).scalar_one()
+        ).strip().upper()
+        connection.rollback()
+    assert isolation == "REPEATABLE-READ"
+
+
+@contextmanager
+def _barrier_after_discovery(engine, on_discovery):
+    """Hold both claimers until each has completed the discovery SELECT.
+
+    The barrier runs from ``after_cursor_execute``, before SQLAlchemy returns
+    from discovery and therefore before either claimer can execute the
+    conditional UPDATE.
+    """
+    local = threading.local()
+    barrier = threading.Barrier(2, timeout=BARRIER_TIMEOUT_SECONDS)
+
+    def after_cursor_execute(
+        _connection,
+        _cursor,
+        statement,
+        _parameters,
+        _context,
+        _executemany,
+    ) -> None:
+        if getattr(local, "seen", False):
+            return
+        sql = str(statement).lstrip().lower()
+        if (
+            sql.startswith("select")
+            and "jobs" in sql
+            and "available_at" in sql
+            and "status" in sql
+            and "attempts" in sql
+        ):
+            local.seen = True
+            on_discovery()
+            barrier.wait(timeout=BARRIER_TIMEOUT_SECONDS)
+
+    event.listen(engine, "after_cursor_execute", after_cursor_execute)
+    try:
+        yield
+    finally:
+        event.remove(engine, "after_cursor_execute", after_cursor_execute)
+
+
+def _claim_worker(
+    engine,
+    *,
+    worker_id: str,
+    index: int,
+    results: dict[int, tuple[str, list[ClaimedJob], str | None]],
+    results_lock: threading.Lock,
+) -> None:
+    session_factory = _session_factory(engine)
+    with session_factory() as session:
+        try:
+            session.execute(
+                text(
+                    f"SET SESSION innodb_lock_wait_timeout = "
+                    f"{LOCK_WAIT_TIMEOUT_SECONDS}"
+                )
+            )
+            claimed = claim_executable_jobs(session, _request(worker_id=worker_id))
+            session.commit()
+            with results_lock:
+                results[index] = ("ok", claimed, None)
+        except Exception as exc:  # noqa: BLE001 - every worker transaction must terminate
+            session.rollback()
+            with results_lock:
+                results[index] = ("error", [], type(exc).__name__)
+
+
+def _run_concurrent_claims(
+    engine, worker_ids: tuple[str, str]
+) -> tuple[
+    dict[int, tuple[str, list[ClaimedJob], str | None]],
+    list[str],
+    list[tuple[str, int]],
+]:
+    _assert_repeatable_read(engine)
+
+    results: dict[int, tuple[str, list[ClaimedJob], str | None]] = {}
+    results_lock = threading.Lock()
+    events: list[str] = []
+    updates: list[tuple[str, int]] = []
+    events_lock = threading.Lock()
+
+    def record(kind: str) -> None:
+        with events_lock:
+            events.append(kind)
+
+    def before_cursor_execute(
+        _connection,
+        _cursor,
+        statement,
+        _parameters,
+        _context,
+        _executemany,
+    ) -> None:
+        if str(statement).lstrip().upper().startswith("UPDATE JOBS"):
+            record("update")
+
+    def after_cursor_execute(
+        _connection,
+        _cursor,
+        statement,
+        _parameters,
+        _context,
+        _executemany,
+    ) -> None:
+        sql = str(statement).lstrip().upper()
+        if sql.startswith("UPDATE JOBS"):
+            rowcount = int(_cursor.rowcount) if _cursor.rowcount is not None else -1
+            with events_lock:
+                updates.append((sql, rowcount))
+
+    event.listen(engine, "before_cursor_execute", before_cursor_execute)
+    event.listen(engine, "after_cursor_execute", after_cursor_execute)
+    try:
+        with (
+            _barrier_after_discovery(engine, lambda: record("discovery")),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            futures = [
+                pool.submit(
+                    _claim_worker,
+                    engine,
+                    worker_id=worker_id,
+                    index=index,
+                    results=results,
+                    results_lock=results_lock,
+                )
+                for index, worker_id in enumerate(worker_ids)
+            ]
+            for future in futures:
+                future.result(timeout=TASK_TIMEOUT_SECONDS)
+    finally:
+        event.remove(engine, "after_cursor_execute", after_cursor_execute)
+        event.remove(engine, "before_cursor_execute", before_cursor_execute)
+
+    return results, events, updates
 
 
 def test_claim_mysql_successful_claim_sets_running_and_preserves_legacy_locks(
@@ -516,3 +670,59 @@ def test_claim_mysql_respects_discovery_order_and_requested_limit(
         assert state["status"] == JOB_STATUS_QUEUED
         assert state["attempts"] == 0
         assert state["lease_token"] is None
+
+
+def test_claim_mysql_two_concurrent_claimers_one_winner(mysql_engine) -> None:
+    job_id = "70000000-0000-4000-8000-000000000001"
+    _seed_jobs(mysql_engine, [_make_job(job_id=job_id)])
+    before = _fresh_row_state(mysql_engine, job_id)
+    assert before is not None
+    assert before["status"] == JOB_STATUS_QUEUED
+    assert before["attempts"] == 0
+
+    results, events, updates = _run_concurrent_claims(
+        mysql_engine, CONCURRENT_WORKER_IDS
+    )
+
+    assert set(results) == {0, 1}
+    assert all(status == "ok" for status, _, _ in results.values()), results
+
+    claims = [results[index][1] for index in (0, 1)]
+    assert sorted(len(claim) for claim in claims) == [0, 1]
+    winner_index = next(index for index, claim in enumerate(claims) if claim)
+    loser_index = 1 - winner_index
+    winner = claims[winner_index][0]
+    loser = claims[loser_index]
+
+    assert isinstance(winner, ClaimedJob)
+    assert winner.job_id == job_id
+    assert winner.attempts == 1
+    assert loser == []
+    _assert_canonical_uuid4(winner.lease_token)
+
+    # Exactly one eligible row exists, so these two discovery SELECTs both saw
+    # the same candidate. The barrier guarantees neither UPDATE ran before both
+    # discovery SELECTs completed.
+    discovery_indices = [
+        index for index, kind in enumerate(events) if kind == "discovery"
+    ]
+    update_indices = [index for index, kind in enumerate(events) if kind == "update"]
+    assert len(discovery_indices) == 2
+    assert len(update_indices) == 2
+    assert max(discovery_indices) < min(update_indices)
+
+    assert len(updates) == 2
+    assert sorted(rowcount for _, rowcount in updates) == [0, 1]
+    for sql, _rowcount in updates:
+        assert "FOR UPDATE" not in sql
+        assert "SKIP LOCKED" not in sql
+        assert "LOCKED_AT" not in sql
+        assert "LOCKED_BY" not in sql
+
+    state = _fresh_row_state(mysql_engine, job_id)
+    assert state is not None
+    assert state["status"] == JOB_STATUS_RUNNING
+    assert state["attempts"] == 1
+    assert state["lease_token"] == winner.lease_token
+    assert state["lease_expires_at"] == NOW + timedelta(seconds=LEASE_SECONDS)
+    assert state["started_at"] == NOW
