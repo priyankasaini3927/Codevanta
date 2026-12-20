@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 import pytest
-from sqlalchemy import event, select, text
+from sqlalchemy import event, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -36,7 +36,7 @@ from app.models.job import Job
 from app.worker.claim import ValidatedClaimRequest, validate_claim_request
 from app.worker.claim_service import claim_executable_jobs
 from app.worker.contracts import ClaimedJob
-from app.worker.discovery import DEFAULT_DISCOVERY_LIMIT
+from app.worker.discovery import DEFAULT_DISCOVERY_LIMIT, discover_executable_jobs
 from tests.mysql_test_support import (
     create_scratch_engine,
     mysql_scratch_url,
@@ -387,6 +387,130 @@ def _run_concurrent_claims(
         event.remove(engine, "before_cursor_execute", before_cursor_execute)
 
     return results, events, updates
+
+
+def _claim_once(engine) -> list[ClaimedJob]:
+    with _session_factory(engine)() as session:
+        try:
+            connection = session.connection()
+            connection.execute(
+                text(
+                    f"SET SESSION innodb_lock_wait_timeout = "
+                    f"{LOCK_WAIT_TIMEOUT_SECONDS}"
+                )
+            )
+            claimed = claim_executable_jobs(session, _request())
+            session.commit()
+            return claimed
+        except Exception:
+            session.rollback()
+            raise
+
+
+def _claim_after_external_cancel(
+    engine, job_id: str
+) -> tuple[list[ClaimedJob], list[str], list[tuple[str, int]], int | None, list[str]]:
+    events: list[str] = []
+    updates: list[tuple[str, int]] = []
+    events_lock = threading.Lock()
+    discovery_event = threading.Event()
+    proceed_event = threading.Event()
+    external_in_progress = threading.Event()
+    discovery_seen = False
+    external_committed = False
+    external_rowcount: int | None = None
+    discovered_ids: list[str] = []
+
+    def record(kind: str) -> None:
+        with events_lock:
+            events.append(kind)
+
+    def after_cursor_execute(
+        _connection,
+        _cursor,
+        statement,
+        _parameters,
+        _context,
+        _executemany,
+    ) -> None:
+        nonlocal discovery_seen
+        if external_in_progress.is_set():
+            return
+
+        sql = str(statement).lstrip()
+        sql_lower = sql.lower()
+        if (
+            not discovery_seen
+            and sql_lower.startswith("select")
+            and "jobs" in sql_lower
+            and "available_at" in sql_lower
+            and "status" in sql_lower
+            and "attempts" in sql_lower
+        ):
+            discovery_seen = True
+            record("discovery")
+            discovery_event.set()
+            if not proceed_event.wait(timeout=TASK_TIMEOUT_SECONDS):
+                raise RuntimeError("timed out waiting for external cancellation")
+            return
+
+        if sql.upper().startswith("UPDATE JOBS"):
+            rowcount = int(_cursor.rowcount) if _cursor.rowcount is not None else -1
+            record("update")
+            with events_lock:
+                updates.append((sql.upper(), rowcount))
+
+    event.listen(engine, "after_cursor_execute", after_cursor_execute)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(_claim_once, engine)
+            try:
+                if not discovery_event.wait(timeout=TASK_TIMEOUT_SECONDS):
+                    raise AssertionError("claim discovery SELECT was not intercepted")
+
+                external_in_progress.set()
+                try:
+                    with _session_factory(engine)() as external_session:
+                        before = _row_state(external_session, job_id)
+                        assert before is not None
+                        assert before["status"] == JOB_STATUS_QUEUED
+                        assert before["attempts"] == 0
+
+                        discovered = discover_executable_jobs(
+                            external_session, now=NOW, limit=1
+                        )
+                        discovered_ids = [job.id for job in discovered]
+
+                        result = external_session.execute(
+                            update(Job.__table__)
+                            .where(
+                                Job.__table__.c.id == job_id,
+                                Job.__table__.c.status == JOB_STATUS_QUEUED,
+                            )
+                            .values(status=JOB_STATUS_CANCELLED)
+                        )
+                        external_rowcount = int(result.rowcount)
+                        record("external_update")
+                        if external_rowcount != 1:
+                            raise AssertionError(
+                                "external cancellation did not update exactly one row"
+                            )
+                        external_session.commit()
+                    external_committed = True
+                finally:
+                    external_in_progress.clear()
+                    record(
+                        "external_commit" if external_committed else "external_rollback"
+                    )
+                    proceed_event.set()
+
+                claimed = future.result(timeout=TASK_TIMEOUT_SECONDS)
+            finally:
+                proceed_event.set()
+    finally:
+        event.remove(engine, "after_cursor_execute", after_cursor_execute)
+
+    return claimed, events, updates, external_rowcount, discovered_ids
 
 
 def test_claim_mysql_successful_claim_sets_running_and_preserves_legacy_locks(
@@ -767,3 +891,61 @@ def test_claim_mysql_two_concurrent_claimers_one_winner(mysql_engine) -> None:
     assert state["lease_token"] == winner.lease_token
     assert state["lease_expires_at"] == NOW + timedelta(seconds=LEASE_SECONDS)
     assert state["started_at"] == NOW
+
+
+def test_claim_mysql_revalidates_eligibility_after_discovery(mysql_engine) -> None:
+    job_id = "80000000-0000-4000-8000-000000000001"
+    available_at = NOW - timedelta(seconds=1)
+    _seed_jobs(
+        mysql_engine,
+        [_make_job(job_id=job_id, available_at=available_at, max_attempts=3)],
+    )
+    before = _fresh_row_state(mysql_engine, job_id)
+    assert before is not None
+    assert before["status"] == JOB_STATUS_QUEUED
+    assert before["attempts"] == 0
+    assert before["available_at"] == available_at
+    assert before["lease_token"] is None
+    assert before["lease_expires_at"] is None
+    assert before["started_at"] is None
+
+    claimed, events, updates, external_rowcount, discovered_ids = (
+        _claim_after_external_cancel(mysql_engine, job_id)
+    )
+
+    # The intercepted discovery moment still saw the queued candidate, and the
+    # independent transaction committed the status change before the claim
+    # service was allowed to continue to its conditional UPDATE.
+    assert discovered_ids == [job_id]
+    assert external_rowcount == 1
+    assert claimed == []
+
+    assert events.count("discovery") == 1
+    assert events.count("external_update") == 1
+    assert events.count("external_commit") == 1
+    assert events.count("update") == 1
+    assert "external_rollback" not in events
+
+    discovery_index = events.index("discovery")
+    external_update_index = events.index("external_update")
+    external_commit_index = events.index("external_commit")
+    update_index = events.index("update")
+    assert discovery_index < external_update_index < external_commit_index < update_index
+
+    assert len(updates) == 1
+    sql, rowcount = updates[0]
+    assert rowcount == 0
+    assert "LEASE_TOKEN" in sql
+    assert "ATTEMPTS" in sql
+    assert "FOR UPDATE" not in sql
+    assert "SKIP LOCKED" not in sql
+
+    state = _fresh_row_state(mysql_engine, job_id)
+    assert state is not None
+    assert state["status"] == JOB_STATUS_CANCELLED
+    assert state["attempts"] == 0
+    assert state["lease_token"] is None
+    assert state["lease_expires_at"] is None
+    assert state["started_at"] is None
+    assert state["locked_at"] is None
+    assert state["locked_by"] is None
