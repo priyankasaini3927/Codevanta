@@ -1,19 +1,9 @@
 import threading
-import time
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
-from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
-from sqlalchemy.dialects import mysql
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import NullPool, StaticPool
-
 from app.api.v1.installations import get_current_user, get_installation_service
 from app.core.config import Settings
 from app.core.exceptions import (
@@ -21,7 +11,6 @@ from app.core.exceptions import (
     GitHubAppProviderError,
     InstallationSetupError,
     NotFoundError,
-    UnauthorizedError,
 )
 from app.core.job_lifecycle import (
     JOB_KIND_MARKER,
@@ -47,6 +36,14 @@ from app.services.installation_service import (
     InstallationService,
     installation_claim_key,
 )
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.dialects import mysql
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool, StaticPool
 
 
 @pytest.fixture
@@ -154,7 +151,10 @@ def make_service(db, settings, fake=None, user_service=None):
 
 # --- Setup state / initiation ---
 
-def test_begin_setup_creates_hashed_user_bound_expiring_state(inst_db, inst_settings) -> None:
+
+def test_begin_setup_creates_hashed_user_bound_expiring_state(
+    inst_db, inst_settings
+) -> None:
     user = make_user(inst_db, "user-a", 1, "alice")
     service = make_service(inst_db, inst_settings)
 
@@ -193,12 +193,17 @@ def start_setup_raw_state(service, user) -> str:
 
 # --- Callback service behaviour ---
 
-def test_callback_success_persists_installation_and_owner_access(inst_db, inst_settings) -> None:
+
+def test_callback_success_persists_installation_and_owner_access(
+    inst_db, inst_settings
+) -> None:
     user = make_user(inst_db, "user-a", 1, "alice")
     service = make_service(inst_db, inst_settings)
     raw_state = start_setup_raw_state(service, user)
 
-    installation = service.complete_setup(user, raw_state=raw_state, installation_id="777", setup_action="install")
+    installation = service.complete_setup(
+        user, raw_state=raw_state, installation_id="777", setup_action="install"
+    )
 
     assert installation.installation_id == 777
     assert installation.account_login == "octo-org"
@@ -226,10 +231,14 @@ def test_callback_replay_of_consumed_state_rejected(inst_db, inst_settings) -> N
     user = make_user(inst_db, "user-a", 1, "alice")
     service = make_service(inst_db, inst_settings)
     raw_state = start_setup_raw_state(service, user)
-    service.complete_setup(user, raw_state=raw_state, installation_id="777", setup_action="install")
+    service.complete_setup(
+        user, raw_state=raw_state, installation_id="777", setup_action="install"
+    )
 
     with pytest.raises(InstallationSetupError):
-        service.complete_setup(user, raw_state=raw_state, installation_id="777", setup_action="install")
+        service.complete_setup(
+            user, raw_state=raw_state, installation_id="777", setup_action="install"
+        )
 
 
 def test_callback_wrong_user_state_rejected(inst_db, inst_settings) -> None:
@@ -239,7 +248,9 @@ def test_callback_wrong_user_state_rejected(inst_db, inst_settings) -> None:
     raw_state = start_setup_raw_state(service, user_a)
 
     with pytest.raises(InstallationSetupError):
-        service.complete_setup(user_b, raw_state=raw_state, installation_id="777", setup_action="install")
+        service.complete_setup(
+            user_b, raw_state=raw_state, installation_id="777", setup_action="install"
+        )
     assert inst_db.scalars(select(GitHubInstallation)).all() == []
 
 
@@ -252,7 +263,9 @@ def test_callback_expired_state_rejected(inst_db, inst_settings) -> None:
     inst_db.commit()
 
     with pytest.raises(InstallationSetupError):
-        service.complete_setup(user, raw_state=raw_state, installation_id="777", setup_action="install")
+        service.complete_setup(
+            user, raw_state=raw_state, installation_id="777", setup_action="install"
+        )
 
 
 def test_callback_invalid_or_missing_state_rejected(inst_db, inst_settings) -> None:
@@ -260,51 +273,69 @@ def test_callback_invalid_or_missing_state_rejected(inst_db, inst_settings) -> N
     service = make_service(inst_db, inst_settings)
     for bad_state in ("", "not-a-real-state"):
         with pytest.raises(InstallationSetupError):
-            service.complete_setup(user, raw_state=bad_state, installation_id="777", setup_action="install")
+            service.complete_setup(
+                user, raw_state=bad_state, installation_id="777", setup_action="install"
+            )
 
 
 @pytest.mark.parametrize("bad_id", ["", "abc", "0", "-1", "1.5", " 777"])
-def test_callback_invalid_installation_id_rejected(inst_db, inst_settings, bad_id) -> None:
+def test_callback_invalid_installation_id_rejected(
+    inst_db, inst_settings, bad_id
+) -> None:
     user = make_user(inst_db, "user-a", 1, "alice")
     service = make_service(inst_db, inst_settings)
     raw_state = start_setup_raw_state(service, user)
 
     with pytest.raises(InstallationSetupError):
-        service.complete_setup(user, raw_state=raw_state, installation_id=bad_id, setup_action="install")
+        service.complete_setup(
+            user, raw_state=raw_state, installation_id=bad_id, setup_action="install"
+        )
 
 
 @pytest.mark.parametrize("bad_action", ["", "request", "removed", "delete"])
-def test_callback_unsupported_setup_action_rejected(inst_db, inst_settings, bad_action) -> None:
+def test_callback_unsupported_setup_action_rejected(
+    inst_db, inst_settings, bad_action
+) -> None:
     user = make_user(inst_db, "user-a", 1, "alice")
     service = make_service(inst_db, inst_settings)
     raw_state = start_setup_raw_state(service, user)
 
     with pytest.raises(InstallationSetupError):
-        service.complete_setup(user, raw_state=raw_state, installation_id="777", setup_action=bad_action)
+        service.complete_setup(
+            user, raw_state=raw_state, installation_id="777", setup_action=bad_action
+        )
 
 
-def test_callback_provider_failure_persists_nothing(inst_db, inst_settings, caplog) -> None:
+def test_callback_provider_failure_persists_nothing(
+    inst_db, inst_settings, caplog
+) -> None:
     user = make_user(inst_db, "user-a", 1, "alice")
     fake = FakeAppService(error=GitHubAppProviderError())
     service = make_service(inst_db, inst_settings, fake)
     raw_state = start_setup_raw_state(service, user)
 
     with pytest.raises(GitHubAppProviderError):
-        service.complete_setup(user, raw_state=raw_state, installation_id="777", setup_action="install")
+        service.complete_setup(
+            user, raw_state=raw_state, installation_id="777", setup_action="install"
+        )
 
     assert inst_db.scalars(select(GitHubInstallation)).all() == []
     assert inst_db.scalars(select(UserInstallationAccess)).all() == []
     assert "777" not in caplog.text or "ghs" not in caplog.text
 
 
-def test_callback_rejects_metadata_for_different_installation(inst_db, inst_settings) -> None:
+def test_callback_rejects_metadata_for_different_installation(
+    inst_db, inst_settings
+) -> None:
     user = make_user(inst_db, "user-a", 1, "alice")
     fake = FakeAppService(metadata=GitHubInstallationMetadata(999, "other", "User"))
     service = make_service(inst_db, inst_settings, fake)
     raw_state = start_setup_raw_state(service, user)
 
     with pytest.raises(GitHubAppProviderError):
-        service.complete_setup(user, raw_state=raw_state, installation_id="777", setup_action="install")
+        service.complete_setup(
+            user, raw_state=raw_state, installation_id="777", setup_action="install"
+        )
 
 
 def test_repeated_valid_callbacks_are_idempotent(inst_db, inst_settings) -> None:
@@ -312,29 +343,46 @@ def test_repeated_valid_callbacks_are_idempotent(inst_db, inst_settings) -> None
     service = make_service(inst_db, inst_settings)
 
     first_state = start_setup_raw_state(service, user)
-    first = service.complete_setup(user, raw_state=first_state, installation_id="777", setup_action="install")
+    first = service.complete_setup(
+        user, raw_state=first_state, installation_id="777", setup_action="install"
+    )
     second_state = start_setup_raw_state(service, user)
-    second = service.complete_setup(user, raw_state=second_state, installation_id="777", setup_action="update")
+    second = service.complete_setup(
+        user, raw_state=second_state, installation_id="777", setup_action="update"
+    )
 
     assert second.id == first.id
     assert len(inst_db.scalars(select(GitHubInstallation)).all()) == 1
     assert len(inst_db.scalars(select(UserInstallationAccess)).all()) == 1
 
 
-def test_callback_cannot_transfer_installation_owned_by_another_user(inst_db, inst_settings) -> None:
+def test_callback_cannot_transfer_installation_owned_by_another_user(
+    inst_db, inst_settings
+) -> None:
     user_a = make_user(inst_db, "user-a", 1, "alice")
     user_b = make_user(inst_db, "user-b", 2, "bob")
     service = make_service(inst_db, inst_settings)
-    service.complete_setup(user_a, raw_state=start_setup_raw_state(service, user_a), installation_id="777", setup_action="install")
+    service.complete_setup(
+        user_a,
+        raw_state=start_setup_raw_state(service, user_a),
+        installation_id="777",
+        setup_action="install",
+    )
 
     with pytest.raises(InstallationSetupError):
-        service.complete_setup(user_b, raw_state=start_setup_raw_state(service, user_b), installation_id="777", setup_action="install")
+        service.complete_setup(
+            user_b,
+            raw_state=start_setup_raw_state(service, user_b),
+            installation_id="777",
+            setup_action="install",
+        )
 
     access = inst_db.scalars(select(UserInstallationAccess)).all()
     assert [row.user_id for row in access] == ["user-a"]
 
 
 # --- C-1: provider-side installation/user verification ---
+
 
 def test_callback_rejects_user_without_provider_access(inst_db, inst_settings) -> None:
     user = make_user(inst_db, "user-a", 1, "alice")
@@ -424,12 +472,12 @@ def test_complete_setup_uses_real_user_token_for_provider_verification(
     assert len(seen) == 1
     assert seen[0].headers["authorization"] == "Bearer ghu_valid"
     access = inst_db.scalars(select(UserInstallationAccess)).all()
-    assert [(row.user_id, row.access_role) for row in access] == [
-        (user.id, "owner")
-    ]
+    assert [(row.user_id, row.access_role) for row in access] == [(user.id, "owner")]
 
 
-def test_user_a_cannot_claim_installation_verified_only_for_user_b(inst_db, inst_settings) -> None:
+def test_user_a_cannot_claim_installation_verified_only_for_user_b(
+    inst_db, inst_settings
+) -> None:
     user_a = make_user(inst_db, "user-a", 1, "alice")
     user_b = make_user(inst_db, "user-b", 2, "bob")
 
@@ -468,6 +516,7 @@ def test_user_a_cannot_claim_installation_verified_only_for_user_b(inst_db, inst
 
 # --- C-2: ownerless installation claim behaviour ---
 
+
 def installation_created_payload(installation_id=777, *, action="created"):
     return {
         "action": action,
@@ -481,6 +530,7 @@ def installation_created_payload(installation_id=777, *, action="created"):
             "suspended_at": None,
         },
     }
+
 
 def test_callback_rejects_already_suspended_installation(
     inst_db, inst_settings
@@ -529,9 +579,7 @@ def test_callback_rejects_suspension_during_provider_verification(
         )
 
     verifier = FakeUserService(on_verify=suspend_installation)
-    service = make_service(
-        inst_db, inst_settings, user_service=verifier
-    )
+    service = make_service(inst_db, inst_settings, user_service=verifier)
 
     with pytest.raises(InstallationSetupError):
         service.complete_setup(
@@ -563,9 +611,7 @@ def test_callback_rejects_suspension_during_verification_without_local_row(
         )
 
     verifier = FakeUserService(on_verify=suspend_installation)
-    service = make_service(
-        inst_db, inst_settings, user_service=verifier
-    )
+    service = make_service(inst_db, inst_settings, user_service=verifier)
 
     with pytest.raises(InstallationSetupError):
         service.complete_setup(
@@ -602,9 +648,7 @@ def test_callback_rejects_deletion_during_provider_verification(
         )
 
     verifier = FakeUserService(on_verify=delete_installation)
-    service = make_service(
-        inst_db, inst_settings, user_service=verifier
-    )
+    service = make_service(inst_db, inst_settings, user_service=verifier)
 
     with pytest.raises(InstallationSetupError):
         service.complete_setup(
@@ -636,9 +680,7 @@ def test_callback_rejects_deletion_during_verification_without_local_row(
         )
 
     verifier = FakeUserService(on_verify=delete_installation)
-    service = make_service(
-        inst_db, inst_settings, user_service=verifier
-    )
+    service = make_service(inst_db, inst_settings, user_service=verifier)
 
     with pytest.raises(InstallationSetupError):
         service.complete_setup(
@@ -866,9 +908,8 @@ def test_webhook_ownerless_installation_is_claimed_only_after_verified_setup(
     )
     assert claimed.id == installation.id
     access = inst_db.scalars(select(UserInstallationAccess)).all()
-    assert [(row.user_id, row.access_role) for row in access] == [
-        (user.id, "owner")
-    ]
+    assert [(row.user_id, row.access_role) for row in access] == [(user.id, "owner")]
+
 
 def test_different_user_cannot_claim_owned_installation_even_with_provider_access(
     inst_db, inst_settings
@@ -944,9 +985,7 @@ def test_multiple_access_rows_fail_closed_as_inconsistent_ownership(
     access = inst_db.scalars(select(UserInstallationAccess)).all()
     assert sorted(row.user_id for row in access) == sorted(owner_ids)
     assert (
-        inst_db.scalar(
-            select(Job).where(Job.job_type == INSTALLATION_CLAIM_JOB_TYPE)
-        )
+        inst_db.scalar(select(Job).where(Job.job_type == INSTALLATION_CLAIM_JOB_TYPE))
         is None
     )
     assert verifier.calls == [(user_a.id, 777)]
@@ -1016,7 +1055,9 @@ def test_setup_and_deletion_lock_installation_then_access_rows(
     assert "FOR UPDATE" in _mysql_sql(delete_access_lock)
 
 
-def test_previously_deleted_installation_can_be_reclaimed(inst_db, inst_settings) -> None:
+def test_previously_deleted_installation_can_be_reclaimed(
+    inst_db, inst_settings
+) -> None:
     user = make_user(inst_db, "user-a", 1, "alice")
     service = make_service(inst_db, inst_settings)
     service.complete_setup(
@@ -1026,9 +1067,12 @@ def test_previously_deleted_installation_can_be_reclaimed(inst_db, inst_settings
         setup_action="install",
     )
     local = inst_db.scalar(select(GitHubInstallation))
-    assert inst_db.scalar(
-        select(Job).where(Job.idempotency_key == installation_claim_key(777))
-    ) is not None
+    assert (
+        inst_db.scalar(
+            select(Job).where(Job.idempotency_key == installation_claim_key(777))
+        )
+        is not None
+    )
 
     webhook = GitHubWebhookService(inst_db, inst_settings)
     assert (
@@ -1045,9 +1089,12 @@ def test_previously_deleted_installation_can_be_reclaimed(inst_db, inst_settings
     assert local.lifecycle_version == 1
     deleted_version = local.lifecycle_version
     assert inst_db.scalars(select(UserInstallationAccess)).all() == []
-    assert inst_db.scalar(
-        select(Job).where(Job.idempotency_key == installation_claim_key(777))
-    ) is None
+    assert (
+        inst_db.scalar(
+            select(Job).where(Job.idempotency_key == installation_claim_key(777))
+        )
+        is None
+    )
 
     reclaimed = service.complete_setup(
         user,
@@ -1061,9 +1108,7 @@ def test_previously_deleted_installation_can_be_reclaimed(inst_db, inst_settings
     assert reclaimed.reinstalled_at is not None
     assert reclaimed.lifecycle_version == deleted_version + 1
     access = inst_db.scalars(select(UserInstallationAccess)).all()
-    assert [(row.user_id, row.access_role) for row in access] == [
-        (user.id, "owner")
-    ]
+    assert [(row.user_id, row.access_role) for row in access] == [(user.id, "owner")]
 
 
 def test_concurrent_owner_claims_create_exactly_one_owner(
@@ -1157,11 +1202,17 @@ def test_concurrent_owner_claims_create_exactly_one_owner(
 
 # --- Ownership-enforced reads ---
 
+
 def test_list_and_get_installations_are_owner_scoped(inst_db, inst_settings) -> None:
     user_a = make_user(inst_db, "user-a", 1, "alice")
     user_b = make_user(inst_db, "user-b", 2, "bob")
     service = make_service(inst_db, inst_settings)
-    service.complete_setup(user_a, raw_state=start_setup_raw_state(service, user_a), installation_id="777", setup_action="install")
+    service.complete_setup(
+        user_a,
+        raw_state=start_setup_raw_state(service, user_a),
+        installation_id="777",
+        setup_action="install",
+    )
 
     mine = service.list_installations(user_a)
     assert [(row.installation_id, role) for row, role in mine] == [(777, "owner")]
@@ -1175,21 +1226,27 @@ def test_list_and_get_installations_are_owner_scoped(inst_db, inst_settings) -> 
 
 # --- GitHubAppService.get_installation (mocked HTTP, real signing) ---
 
+
 def test_get_installation_validates_response_and_uses_app_jwt(inst_settings) -> None:
     seen = []
 
     def handler(request):
         seen.append(request)
-        return httpx.Response(200, json={
-            "id": 777,
-            "account": {"id": 55, "login": "octo-org", "type": "Organization"},
-            "suspended_at": None,
-        })
+        return httpx.Response(
+            200,
+            json={
+                "id": 777,
+                "account": {"id": 55, "login": "octo-org", "type": "Organization"},
+                "suspended_at": None,
+            },
+        )
 
     service = GitHubAppService(
         inst_settings,
         http_client_factory=lambda: httpx.Client(
-            transport=httpx.MockTransport(handler), timeout=httpx.Timeout(1.0), follow_redirects=False
+            transport=httpx.MockTransport(handler),
+            timeout=httpx.Timeout(1.0),
+            follow_redirects=False,
         ),
     )
     metadata = service.get_installation(777)
@@ -1199,19 +1256,25 @@ def test_get_installation_validates_response_and_uses_app_jwt(inst_settings) -> 
     assert len(seen[0].headers["authorization"].split(".")) == 3
 
 
-@pytest.mark.parametrize("payload", [
-    [],
-    {"id": "777", "account": {"login": "x", "type": "User"}},
-    {"id": 888, "account": {"login": "x", "type": "User"}},
-    {"id": 777, "account": {"login": "", "type": "User"}},
-    {"id": 777, "account": {"login": "x"}},
-])
-def test_get_installation_rejects_invalid_provider_payloads(inst_settings, payload) -> None:
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        {"id": "777", "account": {"login": "x", "type": "User"}},
+        {"id": 888, "account": {"login": "x", "type": "User"}},
+        {"id": 777, "account": {"login": "", "type": "User"}},
+        {"id": 777, "account": {"login": "x"}},
+    ],
+)
+def test_get_installation_rejects_invalid_provider_payloads(
+    inst_settings, payload
+) -> None:
     service = GitHubAppService(
         inst_settings,
         http_client_factory=lambda: httpx.Client(
             transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)),
-            timeout=httpx.Timeout(1.0), follow_redirects=False,
+            timeout=httpx.Timeout(1.0),
+            follow_redirects=False,
         ),
     )
     with pytest.raises(GitHubAppProviderError):
@@ -1249,7 +1312,9 @@ def test_get_installation_http_error_is_safe(inst_settings, caplog) -> None:
     service = GitHubAppService(
         inst_settings,
         http_client_factory=lambda: httpx.Client(
-            transport=httpx.MockTransport(handler), timeout=httpx.Timeout(1.0), follow_redirects=False
+            transport=httpx.MockTransport(handler),
+            timeout=httpx.Timeout(1.0),
+            follow_redirects=False,
         ),
     )
     with pytest.raises(GitHubAppProviderError) as exc:
@@ -1259,6 +1324,7 @@ def test_get_installation_http_error_is_safe(inst_settings, caplog) -> None:
 
 
 # --- API layer ---
+
 
 @pytest.fixture
 def inst_app(inst_db, inst_settings):
@@ -1290,10 +1356,14 @@ def inst_client(inst_app):
 
 def test_api_initiate_redirects_to_github_with_state(inst_client, inst_app) -> None:
     _, service, users, _, _ = inst_app
-    response = inst_client.get("/api/v1/installations/github/install", follow_redirects=False)
+    response = inst_client.get(
+        "/api/v1/installations/github/install", follow_redirects=False
+    )
     assert response.status_code == 302
     location = response.headers["location"]
-    assert location.startswith("https://github.com/apps/codevanta-test/installations/new?state=")
+    assert location.startswith(
+        "https://github.com/apps/codevanta-test/installations/new?state="
+    )
     raw_state = parse_qs(urlsplit(location).query)["state"][0]
     row = service.db.scalar(select(OAuthState))
     assert row.state_hash == hash_token(raw_state)
@@ -1306,24 +1376,32 @@ def test_api_setup_then_list_and_detail_happy_path(inst_client, inst_app) -> Non
 
     callback = inst_client.get(
         "/api/v1/installations/github/setup",
-        params={"installation_id": "777", "setup_action": "install", "state": raw_state},
+        params={
+            "installation_id": "777",
+            "setup_action": "install",
+            "state": raw_state,
+        },
+        follow_redirects=False,
     )
-    assert callback.status_code == 200, callback.text
-    body = callback.json()
-    assert body["data"]["installation_id"] == 777
-    assert body["data"]["account_login"] == "octo-org"
-    assert body["data"]["access_role"] == "owner"
+    assert callback.status_code == 303
+    assert callback.headers["location"] == (
+        "http://localhost:5173?github_app=connected"
+    )
 
     listing = inst_client.get("/api/v1/installations")
     assert listing.status_code == 200
     assert [item["installation_id"] for item in listing.json()["data"]] == [777]
+    assert listing.json()["data"][0]["access_role"] == "owner"
 
     detail = inst_client.get("/api/v1/installations/777")
     assert detail.status_code == 200
     assert detail.json()["data"]["account_type"] == "Organization"
+    assert detail.json()["data"]["access_role"] == "owner"
 
 
-def test_api_setup_claims_webhook_created_ownerless_installation(inst_client, inst_app) -> None:
+def test_api_setup_claims_webhook_created_ownerless_installation(
+    inst_client, inst_app
+) -> None:
     _, service, users, _, _ = inst_app
     webhook = GitHubWebhookService(service.db, service.settings)
     assert (
@@ -1344,11 +1422,18 @@ def test_api_setup_claims_webhook_created_ownerless_installation(inst_client, in
             "setup_action": "install",
             "state": raw_state,
         },
+        follow_redirects=False,
     )
-    assert callback.status_code == 200, callback.text
-    assert callback.json()["data"]["access_role"] == "owner"
+
+    assert callback.status_code == 303
+    assert callback.headers["location"] == (
+        "http://localhost:5173?github_app=connected"
+    )
+
     access = service.db.scalars(select(UserInstallationAccess)).all()
-    assert [row.user_id for row in access] == [users["a"].id]
+    assert len(access) == 1
+    assert access[0].user_id == users["a"].id
+    assert access[0].access_role == "owner"
 
 
 def test_api_empty_list_for_user_without_installations(inst_client) -> None:
@@ -1359,7 +1444,12 @@ def test_api_empty_list_for_user_without_installations(inst_client) -> None:
 
 def test_api_cross_user_access_returns_404(inst_client, inst_app) -> None:
     _, service, users, state, _ = inst_app
-    service.complete_setup(users["a"], raw_state=start_setup_raw_state(service, users["a"]), installation_id="777", setup_action="install")
+    service.complete_setup(
+        users["a"],
+        raw_state=start_setup_raw_state(service, users["a"]),
+        installation_id="777",
+        setup_action="install",
+    )
     state["current"] = users["b"]
 
     detail = inst_client.get("/api/v1/installations/777")
@@ -1386,7 +1476,11 @@ def test_api_setup_rejects_bad_state_and_action(inst_client, inst_app) -> None:
     raw_state = start_setup_raw_state(service, users["a"])
     bad_action = inst_client.get(
         "/api/v1/installations/github/setup",
-        params={"installation_id": "777", "setup_action": "uninstall", "state": raw_state},
+        params={
+            "installation_id": "777",
+            "setup_action": "uninstall",
+            "state": raw_state,
+        },
     )
     assert bad_action.status_code == 400
 
@@ -1396,7 +1490,11 @@ def test_api_unauthenticated_requests_rejected(inst_db, inst_settings) -> None:
     application.dependency_overrides[get_db] = lambda: inst_db
     client = TestClient(application, raise_server_exceptions=False)
     try:
-        for url in ("/api/v1/installations", "/api/v1/installations/777", "/api/v1/installations/github/install"):
+        for url in (
+            "/api/v1/installations",
+            "/api/v1/installations/777",
+            "/api/v1/installations/github/install",
+        ):
             response = client.get(url, follow_redirects=False)
             assert response.status_code == 401, url
             assert response.json()["error"]["code"] == "unauthorized"

@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import re
@@ -20,7 +19,9 @@ from app.core.exceptions import (
 from app.core.job_lifecycle import (
     JOB_KIND_MARKER,
     JOB_STATUS_COMPLETED,
+    MARKER_IDEMPOTENCY_NAMESPACE_INSTALLATION_CLAIM,
     MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
+    marker_idempotency_key,
 )
 from app.core.logging import get_logger
 from app.core.security import generate_oauth_state, hash_token
@@ -37,18 +38,18 @@ from app.services.github_user_service import GitHubUserService
 
 logger = get_logger(__name__)
 
-_SLUG_PATTERN = re.compile(
-    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,98}[A-Za-z0-9])?"
-)
+_SLUG_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,98}[A-Za-z0-9])?")
 _SUPPORTED_SETUP_ACTIONS = {"install", "update"}
 OWNER_ROLE = "owner"
 INSTALLATION_CLAIM_JOB_TYPE = MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM
-INSTALLATION_CLAIM_KEY_PREFIX = "github-installation-claim:"
 
 
 def installation_claim_key(installation_id: int) -> str:
     """Return the process/worker-independent ownership claim key."""
-    return f"{INSTALLATION_CLAIM_KEY_PREFIX}{installation_id}"
+    return marker_idempotency_key(
+        MARKER_IDEMPOTENCY_NAMESPACE_INSTALLATION_CLAIM,
+        str(installation_id),
+    )
 
 
 class InstallationService:
@@ -155,7 +156,8 @@ class InstallationService:
                     id=str(uuid4()),
                     state_hash=state_hash,
                     user_id=user.id,
-                    expires_at=now + timedelta(
+                    expires_at=now
+                    + timedelta(
                         minutes=self.settings.GITHUB_INSTALLATION_SETUP_STATE_EXPIRE_MINUTES
                     ),
                 )
@@ -252,9 +254,7 @@ class InstallationService:
         """Create or claim an installation exactly once."""
         installation = self.db.scalar(
             select(GitHubInstallation)
-            .where(
-                GitHubInstallation.installation_id == metadata.installation_id
-            )
+            .where(GitHubInstallation.installation_id == metadata.installation_id)
             .with_for_update()
         )
 
@@ -263,9 +263,7 @@ class InstallationService:
 
             if installation is not None and installation.suspended_at is not None:
                 self.db.rollback()
-                logger.warning(
-                    "Refusing setup for suspended GitHub installation"
-                )
+                logger.warning("Refusing setup for suspended GitHub installation")
                 raise InstallationSetupError()
 
         if installation is None:
@@ -281,9 +279,7 @@ class InstallationService:
 
         access_rows = self.db.scalars(
             select(UserInstallationAccess)
-            .where(
-                UserInstallationAccess.installation_id == installation.id
-            )
+            .where(UserInstallationAccess.installation_id == installation.id)
             .with_for_update()
         ).all()
 
@@ -325,9 +321,7 @@ class InstallationService:
                 status=JOB_STATUS_COMPLETED,
                 available_at=self._now(),
                 completed_at=self._now(),
-                idempotency_key=installation_claim_key(
-                    metadata.installation_id
-                ),
+                idempotency_key=installation_claim_key(metadata.installation_id),
             )
         )
 
@@ -348,9 +342,7 @@ class InstallationService:
         if installation.deleted_at is not None:
             installation.deleted_at = None
             installation.reinstalled_at = self._now()
-            installation.lifecycle_version = (
-                installation.lifecycle_version or 0
-            ) + 1
+            installation.lifecycle_version = (installation.lifecycle_version or 0) + 1
 
         self.db.commit()
 
@@ -415,9 +407,7 @@ class InstallationService:
 
         if current_version != 0 or installation.deleted_at is not None:
             self.db.rollback()
-            logger.warning(
-                "GitHub installation was deleted during setup verification"
-            )
+            logger.warning("GitHub installation was deleted during setup verification")
             raise InstallationSetupError()
 
     def _consume_setup_state(
@@ -465,11 +455,7 @@ class InstallationService:
 
     @staticmethod
     def _parse_installation_id(raw: object) -> int:
-        if (
-            not isinstance(raw, str)
-            or not raw.isascii()
-            or not raw.isdecimal()
-        ):
+        if not isinstance(raw, str) or not raw.isascii() or not raw.isdecimal():
             raise InstallationSetupError()
 
         value = int(raw)
@@ -501,10 +487,7 @@ class InstallationService:
             .order_by(GitHubInstallation.installation_id)
         ).all()
 
-        return [
-            (installation, role)
-            for installation, role in rows
-        ]
+        return [(installation, role) for installation, role in rows]
 
     def get_installation_for_user(
         self,

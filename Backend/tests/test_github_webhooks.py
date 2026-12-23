@@ -1,30 +1,29 @@
 import asyncio
-from datetime import UTC, datetime
 import hashlib
 import hmac
 import inspect
 import json
 import uuid
+from datetime import UTC, datetime
 
+import app.services.github_webhook_service as webhook_module
 import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
-from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
-
-from app.api.v1.webhooks import MAX_WEBHOOK_BODY_BYTES, get_github_webhook_body, github_webhook
+from app.api.v1.webhooks import (
+    MAX_WEBHOOK_BODY_BYTES,
+    get_github_webhook_body,
+    github_webhook,
+)
 from app.core.config import Settings
 from app.core.exceptions import (
-    WebhookConfigurationError,
-    WebhookSignatureError,
     WebhookValidationError,
 )
 from app.core.job_lifecycle import (
     JOB_KIND_MARKER,
     JOB_STATUS_COMPLETED,
+    MARKER_IDEMPOTENCY_NAMESPACE_WEBHOOK,
     MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
     MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+    marker_idempotency_key,
 )
 from app.core.security import verify_github_webhook_signature
 from app.database.session import get_db
@@ -35,9 +34,13 @@ from app.models.job import Job
 from app.models.repository import Repository
 from app.models.user import User
 from app.models.user_installation_access import UserInstallationAccess
-import app.services.github_webhook_service as webhook_module
 from app.services.github_webhook_service import GitHubWebhookService
 from app.services.installation_service import installation_claim_key
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 SECRET = "test-webhook-secret"
 DELIVERY = "11111111-2222-3333-4444-555555555555"
@@ -50,7 +53,9 @@ def sign(body: bytes, secret: str = SECRET) -> str:
 
 @pytest.fixture
 def hook_db() -> Session:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
     for table in (
         User.__table__,
         GitHubInstallation.__table__,
@@ -78,31 +83,50 @@ def hook_settings() -> Settings:
 
 
 def make_service(db, settings=None):
-    return GitHubWebhookService(db, settings or Settings(
-        APP_ENV="development", GITHUB_APP_WEBHOOK_SECRET=SECRET,
-        DATABASE_URL="mysql+pymysql://test_user:***@localhost:3306/test_codevanta",
-    ))
+    return GitHubWebhookService(
+        db,
+        settings
+        or Settings(
+            APP_ENV="development",
+            GITHUB_APP_WEBHOOK_SECRET=SECRET,
+            DATABASE_URL="mysql+pymysql://test_user:***@localhost:3306/test_codevanta",
+        ),
+    )
 
 
 def seed_installation(db, *, with_access=True, with_repo=True):
     user = User(id="user-a", github_user_id=1, username="alice")
     installation = GitHubInstallation(
-        id="local-installation", installation_id=777,
-        account_login="octo", account_type="Organization",
+        id="local-installation",
+        installation_id=777,
+        account_login="octo",
+        account_type="Organization",
     )
     db.add_all([user, installation])
     db.flush()
     if with_access:
-        db.add(UserInstallationAccess(
-            id="local-access", user_id="user-a",
-            installation_id="local-installation", access_role="owner",
-        ))
+        db.add(
+            UserInstallationAccess(
+                id="local-access",
+                user_id="user-a",
+                installation_id="local-installation",
+                access_role="owner",
+            )
+        )
     if with_repo:
-        db.add(Repository(
-            id="local-repo", installation_id="local-installation", github_repo_id=5001,
-            name="demo", full_name="octo/demo", repo_url="https://github.com/octo/demo",
-            default_branch="main", language="Python", is_active=True,
-        ))
+        db.add(
+            Repository(
+                id="local-repo",
+                installation_id="local-installation",
+                github_repo_id=5001,
+                name="demo",
+                full_name="octo/demo",
+                repo_url="https://github.com/octo/demo",
+                default_branch="main",
+                language="Python",
+                is_active=True,
+            )
+        )
     db.commit()
     return user, installation
 
@@ -133,6 +157,7 @@ def repo_payload(repo_id=5002, name="new-repo"):
 
 # --- signature helper ---
 
+
 def test_signature_verification_accepts_valid_and_rejects_tampered() -> None:
     body = b'{"action":"created"}'
     assert verify_github_webhook_signature(body, sign(body), SECRET)
@@ -144,6 +169,7 @@ def test_signature_verification_accepts_valid_and_rejects_tampered() -> None:
 
 
 # --- service lifecycle ---
+
 
 def test_installation_created_creates_record_without_granting_access(hook_db) -> None:
     service = make_service(hook_db)
@@ -174,7 +200,11 @@ def test_webhook_delivery_marker_is_explicitly_classified(hook_db) -> None:
 def test_installation_updated_refreshes_account_metadata(hook_db) -> None:
     _, installation = seed_installation(hook_db)
     payload = installation_payload("updated")
-    payload["installation"]["account"] = {"id": 55, "login": "octo-renamed", "type": "Organization"}
+    payload["installation"]["account"] = {
+        "id": 55,
+        "login": "octo-renamed",
+        "type": "Organization",
+    }
     outcome = make_service(hook_db).process("installation", DELIVERY, payload)
     assert outcome == "processed"
     hook_db.refresh(installation)
@@ -182,7 +212,9 @@ def test_installation_updated_refreshes_account_metadata(hook_db) -> None:
     assert len(hook_db.scalars(select(UserInstallationAccess)).all()) == 1
 
 
-def test_installation_suspended_deactivates_repositories_but_keeps_access(hook_db) -> None:
+def test_installation_suspended_deactivates_repositories_but_keeps_access(
+    hook_db,
+) -> None:
     _, installation = seed_installation(hook_db)
 
     make_service(hook_db).process(
@@ -201,7 +233,10 @@ def test_installation_suspended_deactivates_repositories_but_keeps_access(hook_d
     assert installation.deleted_at is None
     assert installation.lifecycle_version == 1
 
-def test_installation_deleted_deactivates_and_removes_access_preserving_history(hook_db) -> None:
+
+def test_installation_deleted_deactivates_and_removes_access_preserving_history(
+    hook_db,
+) -> None:
     seed_installation(hook_db)
     hook_db.add(
         Job(
@@ -216,7 +251,9 @@ def test_installation_deleted_deactivates_and_removes_access_preserving_history(
     )
     hook_db.commit()
 
-    make_service(hook_db).process("installation", DELIVERY, installation_payload("deleted"))
+    make_service(hook_db).process(
+        "installation", DELIVERY, installation_payload("deleted")
+    )
 
     assert hook_db.scalar(select(GitHubInstallation)) is not None
 
@@ -393,7 +430,10 @@ def test_installation_deleted_ownerless_releases_claim_without_audit(hook_db) ->
         is None
     )
 
-def test_installation_unsuspended_clears_state_without_reactivating_repositories(hook_db) -> None:
+
+def test_installation_unsuspended_clears_state_without_reactivating_repositories(
+    hook_db,
+) -> None:
     _, installation = seed_installation(hook_db)
     service = make_service(hook_db)
 
@@ -419,15 +459,21 @@ def test_installation_unsuspended_clears_state_without_reactivating_repositories
     assert repo.is_active is False
     assert len(hook_db.scalars(select(UserInstallationAccess)).all()) == 1
 
+
 def test_repositories_added_upserts_active_and_removed_deactivates(hook_db) -> None:
     seed_installation(hook_db)
     payload = {
         "action": "added",
-        "installation": {"id": 777, "account": {"login": "octo", "type": "Organization"}},
+        "installation": {
+            "id": 777,
+            "account": {"login": "octo", "type": "Organization"},
+        },
         "repositories_added": [repo_payload()],
         "repositories_removed": [repo_payload(5001, "demo")],
     }
-    outcome = make_service(hook_db).process("installation_repositories", DELIVERY, payload)
+    outcome = make_service(hook_db).process(
+        "installation_repositories", DELIVERY, payload
+    )
     assert outcome == "processed"
     repos = {r.github_repo_id: r for r in hook_db.scalars(select(Repository)).all()}
     assert repos[5002].is_active is True and repos[5002].full_name == "octo/new-repo"
@@ -437,19 +483,32 @@ def test_repositories_added_upserts_active_and_removed_deactivates(hook_db) -> N
 def test_repository_readded_reactivates(hook_db) -> None:
     seed_installation(hook_db)
     service = make_service(hook_db)
-    service.process("installation_repositories", str(uuid.uuid4()), {
-        "action": "removed",
-        "installation": {"id": 777},
-        "repositories_added": [],
-        "repositories_removed": [repo_payload(5001, "demo")],
-    })
-    service.process("installation_repositories", str(uuid.uuid4()), {
-        "action": "added",
-        "installation": {"id": 777},
-        "repositories_added": [repo_payload(5001, "demo")],
-        "repositories_removed": [],
-    })
-    assert hook_db.scalar(select(Repository).where(Repository.github_repo_id == 5001)).is_active is True
+    service.process(
+        "installation_repositories",
+        str(uuid.uuid4()),
+        {
+            "action": "removed",
+            "installation": {"id": 777},
+            "repositories_added": [],
+            "repositories_removed": [repo_payload(5001, "demo")],
+        },
+    )
+    service.process(
+        "installation_repositories",
+        str(uuid.uuid4()),
+        {
+            "action": "added",
+            "installation": {"id": 777},
+            "repositories_added": [repo_payload(5001, "demo")],
+            "repositories_removed": [],
+        },
+    )
+    assert (
+        hook_db.scalar(
+            select(Repository).where(Repository.github_repo_id == 5001)
+        ).is_active
+        is True
+    )
 
 
 def test_delayed_repository_added_after_suspension_is_ignored(hook_db) -> None:
@@ -505,28 +564,66 @@ def test_delayed_repository_added_after_deletion_is_ignored(hook_db) -> None:
         == "processed"
     )
 
-    repos = {repo.github_repo_id: repo for repo in hook_db.scalars(select(Repository)).all()}
+    repos = {
+        repo.github_repo_id: repo for repo in hook_db.scalars(select(Repository)).all()
+    }
     assert repos[5001].is_active is False
     assert 5002 not in repos
 
 
 def test_unknown_installation_event_is_acknowledged_noop(hook_db) -> None:
-    outcome = make_service(hook_db).process("installation_repositories", DELIVERY, {
-        "action": "added",
-        "installation": {"id": 999999},
-        "repositories_added": [repo_payload()],
-        "repositories_removed": [],
-    })
+    outcome = make_service(hook_db).process(
+        "installation_repositories",
+        DELIVERY,
+        {
+            "action": "added",
+            "installation": {"id": 999999},
+            "repositories_added": [repo_payload()],
+            "repositories_removed": [],
+        },
+    )
     assert outcome == "processed"
     assert hook_db.scalars(select(Repository)).all() == []
 
 
 def test_duplicate_delivery_is_idempotent_noop(hook_db) -> None:
     service = make_service(hook_db)
-    assert service.process("installation", DELIVERY, installation_payload()) == "processed"
-    assert service.process("installation", DELIVERY, installation_payload()) == "duplicate"
+    assert (
+        service.process("installation", DELIVERY, installation_payload()) == "processed"
+    )
+    assert (
+        service.process("installation", DELIVERY, installation_payload()) == "duplicate"
+    )
     assert len(hook_db.scalars(select(GitHubInstallation)).all()) == 1
-    assert len(hook_db.scalars(select(Job).where(Job.idempotency_key == f"github-webhook:{DELIVERY}")).all()) == 1
+    assert (
+        len(
+            hook_db.scalars(
+                select(Job).where(Job.idempotency_key == f"github-webhook:{DELIVERY}")
+            ).all()
+        )
+        == 1
+    )
+
+
+def test_marker_key_preserves_exact_delivery_id_case_and_idempotency(hook_db) -> None:
+    delivery = "Delivery-Mixed-Case-123"
+    service = make_service(hook_db)
+
+    assert (
+        service.process("installation", delivery, installation_payload()) == "processed"
+    )
+    assert (
+        service.process("installation", delivery, installation_payload()) == "duplicate"
+    )
+
+    expected = marker_idempotency_key(MARKER_IDEMPOTENCY_NAMESPACE_WEBHOOK, delivery)
+    keys = set(hook_db.scalars(select(Job.idempotency_key)).all())
+    assert expected in keys
+    assert (
+        marker_idempotency_key(MARKER_IDEMPOTENCY_NAMESPACE_WEBHOOK, delivery.lower())
+        not in keys
+    )
+    assert len(hook_db.scalars(select(Job)).all()) == 1
 
 
 def test_event_outside_allowlist_ignored_without_claim(hook_db) -> None:
@@ -536,55 +633,144 @@ def test_event_outside_allowlist_ignored_without_claim(hook_db) -> None:
     assert hook_db.scalars(select(Job)).all() == []
 
 
-@pytest.mark.parametrize("payload", [
-    {},
-    {"action": "created"},
-    {"action": "created", "installation": {"id": "777", "account": {"login": "x", "type": "User"}}},
-    {"action": "created", "installation": {"id": True, "account": {"login": "x", "type": "User"}}},
-    {"action": "created", "installation": {"id": 0, "account": {"login": "x", "type": "User"}}},
-    {"action": "created", "installation": {"id": 777, "account": {"login": "", "type": "Organization"}}},
-    {"action": "created", "installation": {"id": 777, "account": {"login": "octo"}}},
-    {"action": "frobnicate", "installation": {"id": 777, "account": {"login": "octo", "type": "Organization"}}},
-])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"action": "created"},
+        {
+            "action": "created",
+            "installation": {"id": "777", "account": {"login": "x", "type": "User"}},
+        },
+        {
+            "action": "created",
+            "installation": {"id": True, "account": {"login": "x", "type": "User"}},
+        },
+        {
+            "action": "created",
+            "installation": {"id": 0, "account": {"login": "x", "type": "User"}},
+        },
+        {
+            "action": "created",
+            "installation": {
+                "id": 777,
+                "account": {"login": "", "type": "Organization"},
+            },
+        },
+        {
+            "action": "created",
+            "installation": {"id": 777, "account": {"login": "octo"}},
+        },
+        {
+            "action": "frobnicate",
+            "installation": {
+                "id": 777,
+                "account": {"login": "octo", "type": "Organization"},
+            },
+        },
+    ],
+)
 def test_malformed_installation_payloads_rejected(hook_db, payload) -> None:
     with pytest.raises(WebhookValidationError):
         make_service(hook_db).process("installation", DELIVERY, payload)
     assert hook_db.scalars(select(GitHubInstallation)).all() == []
 
 
-@pytest.mark.parametrize("bad_repo", [
-    {"id": "5001", "name": "x", "full_name": "o/x", "html_url": "https://github.com/o/x"},
-    {"id": 0, "name": "x", "full_name": "o/x", "html_url": "https://github.com/o/x"},
-    {"id": 5009, "name": "", "full_name": "o/x", "html_url": "https://github.com/o/x"},
-    {"id": 5009, "name": "x", "full_name": "o/x", "html_url": ""},
-    {"id": 5009, "name": "x" * 300, "full_name": "o/x", "html_url": "https://github.com/o/x"},
-    {"id": 5009, "name": "x", "full_name": "o/x", "html_url": "https://github.com/o/x", "language": 42},
-    {"id": 5009, "name": "x", "full_name": "o/x", "html_url": "javascript:alert(1)"},
-    {"id": 5009, "name": "x", "full_name": "o/x", "html_url": "http://github.com/o/x"},
-    {"id": 5009, "name": "x", "full_name": "o/x", "html_url": "https://user:pass@github.com/o/x"},
-    {"id": 5009, "name": "x", "full_name": "o/x", "html_url": "https://invalid hostname.com/o/x"},
-])
+@pytest.mark.parametrize(
+    "bad_repo",
+    [
+        {
+            "id": "5001",
+            "name": "x",
+            "full_name": "o/x",
+            "html_url": "https://github.com/o/x",
+        },
+        {
+            "id": 0,
+            "name": "x",
+            "full_name": "o/x",
+            "html_url": "https://github.com/o/x",
+        },
+        {
+            "id": 5009,
+            "name": "",
+            "full_name": "o/x",
+            "html_url": "https://github.com/o/x",
+        },
+        {"id": 5009, "name": "x", "full_name": "o/x", "html_url": ""},
+        {
+            "id": 5009,
+            "name": "x" * 300,
+            "full_name": "o/x",
+            "html_url": "https://github.com/o/x",
+        },
+        {
+            "id": 5009,
+            "name": "x",
+            "full_name": "o/x",
+            "html_url": "https://github.com/o/x",
+            "language": 42,
+        },
+        {
+            "id": 5009,
+            "name": "x",
+            "full_name": "o/x",
+            "html_url": "javascript:alert(1)",
+        },
+        {
+            "id": 5009,
+            "name": "x",
+            "full_name": "o/x",
+            "html_url": "http://github.com/o/x",
+        },
+        {
+            "id": 5009,
+            "name": "x",
+            "full_name": "o/x",
+            "html_url": "https://user:pass@github.com/o/x",
+        },
+        {
+            "id": 5009,
+            "name": "x",
+            "full_name": "o/x",
+            "html_url": "https://invalid hostname.com/o/x",
+        },
+    ],
+)
 def test_malformed_repository_payloads_rejected(hook_db, bad_repo) -> None:
     seed_installation(hook_db, with_repo=False)
     with pytest.raises(WebhookValidationError):
-        make_service(hook_db).process("installation_repositories", DELIVERY, {
-            "action": "added",
-            "installation": {"id": 777},
-            "repositories_added": [bad_repo],
-            "repositories_removed": [],
-        })
+        make_service(hook_db).process(
+            "installation_repositories",
+            DELIVERY,
+            {
+                "action": "added",
+                "installation": {"id": 777},
+                "repositories_added": [bad_repo],
+                "repositories_removed": [],
+            },
+        )
     assert hook_db.scalars(select(Repository)).all() == []
 
 
-def test_webhook_rejects_duplicate_repositories_added_without_partial_mutation(hook_db) -> None:
+def test_webhook_rejects_duplicate_repositories_added_without_partial_mutation(
+    hook_db,
+) -> None:
     seed_installation(hook_db, with_repo=False)
     with pytest.raises(WebhookValidationError):
-        make_service(hook_db).process("installation_repositories", DELIVERY, {
-            "action": "added",
-            "installation": {"id": 777},
-            "repositories_added": [repo_payload(5002, "one"), repo_payload(5002, "dup")],
-            "repositories_removed": [],
-        })
+        make_service(hook_db).process(
+            "installation_repositories",
+            DELIVERY,
+            {
+                "action": "added",
+                "installation": {"id": 777},
+                "repositories_added": [
+                    repo_payload(5002, "one"),
+                    repo_payload(5002, "dup"),
+                ],
+                "repositories_removed": [],
+            },
+        )
     assert hook_db.scalars(select(Repository)).all() == []
     assert hook_db.scalars(select(Job)).all() == []
 
@@ -594,17 +780,22 @@ def test_webhook_accepts_github_enterprise_repository_html_url(hook_db) -> None:
     payload = {
         "action": "added",
         "installation": {"id": 777},
-        "repositories_added": [{
-            "id": 5002,
-            "name": "enterprise",
-            "full_name": "octo/enterprise",
-            "html_url": "https://github.example.corp/octo/enterprise",
-            "default_branch": "main",
-            "language": "Go",
-        }],
+        "repositories_added": [
+            {
+                "id": 5002,
+                "name": "enterprise",
+                "full_name": "octo/enterprise",
+                "html_url": "https://github.example.corp/octo/enterprise",
+                "default_branch": "main",
+                "language": "Go",
+            }
+        ],
         "repositories_removed": [],
     }
-    assert make_service(hook_db).process("installation_repositories", DELIVERY, payload) == "processed"
+    assert (
+        make_service(hook_db).process("installation_repositories", DELIVERY, payload)
+        == "processed"
+    )
     repo = hook_db.scalar(select(Repository).where(Repository.github_repo_id == 5002))
     assert repo is not None
     assert repo.repo_url == "https://github.example.corp/octo/enterprise"
@@ -613,10 +804,14 @@ def test_webhook_accepts_github_enterprise_repository_html_url(hook_db) -> None:
 @pytest.mark.parametrize("bad_delivery", ["", "has space", "x" * 300])
 def test_invalid_delivery_id_rejected(hook_db, bad_delivery) -> None:
     with pytest.raises(WebhookValidationError):
-        make_service(hook_db).process("installation", bad_delivery, installation_payload())
+        make_service(hook_db).process(
+            "installation", bad_delivery, installation_payload()
+        )
 
 
-def test_lifecycle_integrity_failure_propagates_not_duplicate(hook_db, monkeypatch) -> None:
+def test_lifecycle_integrity_failure_propagates_not_duplicate(
+    hook_db, monkeypatch
+) -> None:
     seed_installation(hook_db)
     service = make_service(hook_db)
 
@@ -635,11 +830,16 @@ def test_audit_insertion_failure_rolls_back_deletion(hook_db, monkeypatch) -> No
     seed_installation(hook_db)
     # Pre-seed an audit row whose ID the service will reuse for its audit
     # entry, forcing an IntegrityError at commit time.
-    hook_db.add(AuditLog(
-        id="audit-dup", user_id="user-a", action="github_installation.deleted",
-        resource_type="github_installation", resource_id="local-installation",
-        details="{}",
-    ))
+    hook_db.add(
+        AuditLog(
+            id="audit-dup",
+            user_id="user-a",
+            action="github_installation.deleted",
+            resource_type="github_installation",
+            resource_id="local-installation",
+            details="{}",
+        )
+    )
     hook_db.commit()
 
     class FakeUUID:
@@ -653,14 +853,18 @@ def test_audit_insertion_failure_rolls_back_deletion(hook_db, monkeypatch) -> No
     monkeypatch.setattr(webhook_module, "uuid4", lambda: FakeUUID(next(ids)))
 
     with pytest.raises(IntegrityError):
-        make_service(hook_db).process("installation", DELIVERY, installation_payload("deleted"))
+        make_service(hook_db).process(
+            "installation", DELIVERY, installation_payload("deleted")
+        )
 
     assert len(hook_db.scalars(select(UserInstallationAccess)).all()) == 1
     assert hook_db.scalar(select(Repository)).is_active is True
     assert hook_db.scalars(select(Job)).all() == []
 
 
-def test_generic_sqlalchemy_failure_propagates_after_rollback(hook_db, monkeypatch) -> None:
+def test_generic_sqlalchemy_failure_propagates_after_rollback(
+    hook_db, monkeypatch
+) -> None:
     seed_installation(hook_db)
     service = make_service(hook_db)
 
@@ -678,14 +882,22 @@ def test_generic_sqlalchemy_failure_propagates_after_rollback(hook_db, monkeypat
 
 def test_preexisting_delivery_key_returns_duplicate_without_applying(hook_db) -> None:
     seed_installation(hook_db)
-    hook_db.add(Job(
-        id="existing-claim", job_kind=JOB_KIND_MARKER, job_type=MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, payload={},
-        status=JOB_STATUS_COMPLETED, available_at=datetime.now(UTC).replace(tzinfo=None),
-        idempotency_key=f"github-webhook:{DELIVERY}",
-    ))
+    hook_db.add(
+        Job(
+            id="existing-claim",
+            job_kind=JOB_KIND_MARKER,
+            job_type=MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+            payload={},
+            status=JOB_STATUS_COMPLETED,
+            available_at=datetime.now(UTC).replace(tzinfo=None),
+            idempotency_key=f"github-webhook:{DELIVERY}",
+        )
+    )
     hook_db.commit()
 
-    outcome = make_service(hook_db).process("installation", DELIVERY, installation_payload("deleted"))
+    outcome = make_service(hook_db).process(
+        "installation", DELIVERY, installation_payload("deleted")
+    )
     assert outcome == "duplicate"
     # Lifecycle was not applied: access and active repository remain.
     assert len(hook_db.scalars(select(UserInstallationAccess)).all()) == 1
@@ -698,7 +910,9 @@ def test_unrelated_claim_integrity_failure_propagates(hook_db, monkeypatch) -> N
     service = make_service(hook_db)
 
     def explode(delivery_id, event_type, payload):
-        raise IntegrityError("INSERT INTO jobs ...", {}, Exception("unrelated constraint"))
+        raise IntegrityError(
+            "INSERT INTO jobs ...", {}, Exception("unrelated constraint")
+        )
 
     monkeypatch.setattr(service, "_claim", explode)
     with pytest.raises(IntegrityError):
@@ -712,10 +926,13 @@ def test_validation_failure_releases_delivery_claim_for_retry(hook_db) -> None:
     service = make_service(hook_db)
     with pytest.raises(WebhookValidationError):
         service.process("installation", DELIVERY, {"action": "created"})
-    assert service.process("installation", DELIVERY, installation_payload()) == "processed"
+    assert (
+        service.process("installation", DELIVERY, installation_payload()) == "processed"
+    )
 
 
 # --- API layer ---
+
 
 @pytest.fixture
 def hook_client(hook_db, hook_settings):
@@ -726,12 +943,24 @@ def hook_client(hook_db, hook_settings):
     application.dependency_overrides.clear()
 
 
-def post_webhook(client, payload, *, event="installation", delivery=DELIVERY, secret=SECRET, signature=None, headers=None, raw=None):
+def post_webhook(
+    client,
+    payload,
+    *,
+    event="installation",
+    delivery=DELIVERY,
+    secret=SECRET,
+    signature=None,
+    headers=None,
+    raw=None,
+):
     body = raw if raw is not None else json.dumps(payload).encode()
     hdrs = {
         "X-GitHub-Event": event,
         "X-GitHub-Delivery": delivery,
-        "X-Hub-Signature-256": signature if signature is not None else sign(body, secret),
+        "X-Hub-Signature-256": signature
+        if signature is not None
+        else sign(body, secret),
         "Content-Type": "application/json",
     }
     if headers:
@@ -766,7 +995,9 @@ def test_api_tampered_body_rejected(hook_client) -> None:
     assert response.status_code == 401
 
 
-@pytest.mark.parametrize("missing", ["X-GitHub-Event", "X-GitHub-Delivery", "X-Hub-Signature-256"])
+@pytest.mark.parametrize(
+    "missing", ["X-GitHub-Event", "X-GitHub-Delivery", "X-Hub-Signature-256"]
+)
 def test_api_missing_required_headers_rejected(hook_client, missing) -> None:
     body = json.dumps(installation_payload()).encode()
     headers = {
@@ -775,14 +1006,17 @@ def test_api_missing_required_headers_rejected(hook_client, missing) -> None:
         "X-Hub-Signature-256": sign(body),
     }
     del headers[missing]
-    response = hook_client.post("/api/v1/webhooks/github", content=body, headers=headers)
+    response = hook_client.post(
+        "/api/v1/webhooks/github", content=body, headers=headers
+    )
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "webhook_validation_failed"
 
 
 def test_api_missing_webhook_secret_config_fails_503(hook_db, caplog) -> None:
     settings = Settings(
-        APP_ENV="development", GITHUB_APP_WEBHOOK_SECRET="",
+        APP_ENV="development",
+        GITHUB_APP_WEBHOOK_SECRET="",
         DATABASE_URL="mysql+pymysql://test_user:***@localhost:3306/test_codevanta",
     )
     application = create_app(settings)
@@ -808,7 +1042,9 @@ def test_api_non_object_json_rejected_400(hook_client) -> None:
 
 def test_api_ping_and_unsupported_events_ignored_200(hook_client) -> None:
     for event in ("ping", "push"):
-        response = post_webhook(hook_client, {"zen": "ok"}, event=event, delivery=str(uuid.uuid4()))
+        response = post_webhook(
+            hook_client, {"zen": "ok"}, event=event, delivery=str(uuid.uuid4())
+        )
         assert response.status_code == 200
         assert response.json()["data"]["status"] == "ignored"
 

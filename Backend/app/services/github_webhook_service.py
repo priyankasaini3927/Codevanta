@@ -13,7 +13,9 @@ from app.core.exceptions import WebhookValidationError
 from app.core.job_lifecycle import (
     JOB_KIND_MARKER,
     JOB_STATUS_COMPLETED,
+    MARKER_IDEMPOTENCY_NAMESPACE_WEBHOOK,
     MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+    marker_idempotency_key,
 )
 from app.core.logging import get_logger
 from app.core.repository_metadata import (
@@ -71,7 +73,11 @@ class GitHubWebhookService:
                 self.db.rollback()
                 exists = self.db.scalar(
                     select(Job.id).where(
-                        Job.idempotency_key == f"github-webhook:{delivery_id}"
+                        Job.idempotency_key
+                        == marker_idempotency_key(
+                            MARKER_IDEMPOTENCY_NAMESPACE_WEBHOOK,
+                            delivery_id,
+                        )
                     )
                 )
                 # End the read transaction so the session is left clean.
@@ -123,11 +129,17 @@ class GitHubWebhookService:
                 id=str(uuid4()),
                 job_kind=JOB_KIND_MARKER,
                 job_type=MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
-                payload={"event": event_type, "action": str(payload.get("action", ""))[:50]},
+                payload={
+                    "event": event_type,
+                    "action": str(payload.get("action", ""))[:50],
+                },
                 status=JOB_STATUS_COMPLETED,
                 available_at=now,
                 completed_at=now,
-                idempotency_key=f"github-webhook:{delivery_id}",
+                idempotency_key=marker_idempotency_key(
+                    MARKER_IDEMPOTENCY_NAMESPACE_WEBHOOK,
+                    delivery_id,
+                ),
             )
         )
         self.db.flush()
@@ -219,9 +231,7 @@ class GitHubWebhookService:
         now = self._now()
 
         repositories = self.db.scalars(
-            select(Repository).where(
-                Repository.installation_id == installation.id
-            )
+            select(Repository).where(Repository.installation_id == installation.id)
         ).all()
 
         for repo in repositories:
@@ -230,9 +240,7 @@ class GitHubWebhookService:
         installation.account_login = account_login
         installation.account_type = account_type
         installation.suspended_at = now
-        installation.lifecycle_version = (
-            installation.lifecycle_version or 0
-        ) + 1
+        installation.lifecycle_version = (installation.lifecycle_version or 0) + 1
 
     def _deactivate_installation(
         self,
@@ -361,12 +369,13 @@ class GitHubWebhookService:
         installation.account_type = account_type
 
         # A metadata event must never revive a deleted installation.
-        if clear_suspension and installation.deleted_at is None:
-            if installation.suspended_at is not None:
-                installation.suspended_at = None
-                installation.lifecycle_version = (
-                    installation.lifecycle_version or 0
-                ) + 1
+        if (
+            clear_suspension
+            and installation.deleted_at is None
+            and installation.suspended_at is not None
+        ):
+            installation.suspended_at = None
+            installation.lifecycle_version = (installation.lifecycle_version or 0) + 1
 
         return installation
 
@@ -420,10 +429,7 @@ class GitHubWebhookService:
         if installation is None:
             return
         # Ignore delayed events for deleted or suspended installations.
-        if (
-            installation.deleted_at is not None
-            or installation.suspended_at is not None
-        ):
+        if installation.deleted_at is not None or installation.suspended_at is not None:
             return
         for repo in parsed_added:
             self._upsert_repository(installation, repo)
@@ -437,7 +443,9 @@ class GitHubWebhookService:
                 existing.is_active = False
 
     def _upsert_repository(self, installation: GitHubInstallation, repo: dict) -> None:
-        existing = self.db.scalar(select(Repository).where(Repository.github_repo_id == repo["id"]))
+        existing = self.db.scalar(
+            select(Repository).where(Repository.github_repo_id == repo["id"])
+        )
         if existing is not None and existing.installation_id != installation.id:
             raise WebhookValidationError()
         if existing is None:
@@ -470,7 +478,11 @@ class GitHubWebhookService:
         if not isinstance(data, dict):
             raise WebhookValidationError()
         installation_id = data.get("id")
-        if isinstance(installation_id, bool) or not isinstance(installation_id, int) or installation_id <= 0:
+        if (
+            isinstance(installation_id, bool)
+            or not isinstance(installation_id, int)
+            or installation_id <= 0
+        ):
             raise WebhookValidationError()
         account = data.get("account")
         if account_optional and account is None:
@@ -484,8 +496,12 @@ class GitHubWebhookService:
         if account_optional and account == {}:
             return data, "", ""
         if (
-            not isinstance(login, str) or not login.strip() or len(login) > 255
-            or not isinstance(account_type, str) or not account_type.strip() or len(account_type) > 50
+            not isinstance(login, str)
+            or not login.strip()
+            or len(login) > 255
+            or not isinstance(account_type, str)
+            or not account_type.strip()
+            or len(account_type) > 50
         ):
             raise WebhookValidationError()
         return data, login, account_type
