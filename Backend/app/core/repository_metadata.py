@@ -13,6 +13,65 @@ class InvalidRepositoryMetadataError(Exception):
     """Raised when a GitHub repository payload fails validation."""
 
 
+# Git refname rules (contract §7 / P2). This is intentionally strict and pure.
+_GIT_REF_FORBIDDEN_CHARS = set("~^:?*[\\")
+_GIT_REF_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def validate_git_branch_name(value: object) -> str:
+    """Validate a GitHub branch name used under refs/heads/.
+
+    Returns the original string unchanged. Raises InvalidRepositoryMetadataError
+    for any invalid input. No normalization, trimming, coercion, or pre-encoding.
+    """
+
+    def _invalid() -> InvalidRepositoryMetadataError:
+        return InvalidRepositoryMetadataError("Invalid repository branch name.")
+
+    if not isinstance(value, str):
+        raise _invalid()
+    if value == "":
+        raise _invalid()
+    try:
+        utf8_len = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        # Reject invalid UTF-8 encoding cases such as lone surrogates.
+        raise _invalid() from None
+    if utf8_len > 255:
+        raise _invalid()
+    if value.startswith("refs/heads/"):
+        raise _invalid()
+    if value.startswith("/") or value.endswith("/"):
+        raise _invalid()
+    if "//" in value:
+        raise _invalid()
+    if any(ch.isspace() for ch in value):
+        raise _invalid()
+    if _GIT_REF_CONTROL_RE.search(value):
+        raise _invalid()
+    if "@{" in value or value == "@":
+        raise _invalid()
+    if ".." in value:
+        raise _invalid()
+    if any(ch in _GIT_REF_FORBIDDEN_CHARS for ch in value):
+        raise _invalid()
+
+    components = value.split("/")
+    for component in components:
+        if component == "":
+            raise _invalid()
+        if component == ".":
+            raise _invalid()
+        if component.startswith("."):
+            raise _invalid()
+        if component.endswith("."):
+            raise _invalid()
+        if component.lower().endswith(".lock"):
+            raise _invalid()
+
+    return value
+
+
 def is_valid_repository_html_url(html_url: object) -> bool:
     """Return True when html_url is a credential-free HTTPS URL with a valid hostname."""
     if not isinstance(html_url, str) or not html_url or len(html_url) > 2048:
