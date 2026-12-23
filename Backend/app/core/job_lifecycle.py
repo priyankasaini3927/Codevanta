@@ -9,6 +9,9 @@ Rules:
 - An ``executable`` job uses the executable status set and must be an
   explicitly registered executable type.
 - Unknown kinds, types, or statuses fail closed.
+- ``attempts`` counts execution starts/claims, never completed runs. Claiming
+  increments it atomically; lease/reaper recovery requeues without a second
+  increment. ``max_attempts`` includes the first start.
 """
 
 from __future__ import annotations
@@ -20,6 +23,19 @@ from datetime import datetime
 JOB_KIND_MARKER = "marker"
 JOB_KIND_EXECUTABLE = "executable"
 JOB_KINDS = frozenset({JOB_KIND_MARKER, JOB_KIND_EXECUTABLE})
+
+# --- attempt budget contract ---
+
+# ``attempts`` counts execution starts/claims already consumed, not completed
+# runs. A fresh executable job has ``attempts=0``; claiming it increments the
+# counter atomically. Lease expiry/recovery must requeue without incrementing
+# again, because the abandoned start was already counted.
+MIN_ATTEMPTS = 0
+
+# ``jobs.max_attempts`` is a signed 32-bit MySQL ``INT``. This is also the
+# upper bound accepted by the enqueue service and enforced by the database
+# CHECK added in migration ``e5f6a7b8c9d0``.
+MAX_ATTEMPTS = 2_147_483_647
 
 # --- executable statuses ---
 
@@ -53,9 +69,7 @@ ALL_JOB_STATUSES = EXECUTABLE_JOB_STATUSES | MARKER_JOB_STATUSES
 # Statuses that require no further automatic work. ``cancelled`` is terminal
 # for automatic processing but may be manually requeued; ``failed`` may be
 # retried while attempts remain.
-TERMINAL_EXECUTABLE_STATUSES = frozenset(
-    {JOB_STATUS_SUCCEEDED, JOB_STATUS_EXHAUSTED}
-)
+TERMINAL_EXECUTABLE_STATUSES = frozenset({JOB_STATUS_SUCCEEDED, JOB_STATUS_EXHAUSTED})
 
 # --- job types ---
 
@@ -70,6 +84,21 @@ MARKER_JOB_TYPES = frozenset(
         MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
     }
 )
+
+# Idempotency-key namespaces owned by the marker producers. Executable jobs
+# must never use these prefixes; keeping the literals here prevents the
+# producers and the enqueue validator from drifting apart.
+MARKER_IDEMPOTENCY_NAMESPACE_WEBHOOK = "github-webhook"
+MARKER_IDEMPOTENCY_NAMESPACE_INSTALLATION_CLAIM = "github-installation-claim"
+
+
+# Marker keys are exact, case-sensitive identifiers. Do not lowercase the
+# identifier: existing GitHub delivery IDs are part of the persisted identity
+# and changing their case would break idempotency for already-seen deliveries.
+def marker_idempotency_key(namespace: str, identifier: str) -> str:
+    """Return the canonical marker key for an exact external identifier."""
+    return f"{namespace}:{identifier}"
+
 
 # Initial executable job types. Handlers are not implemented in Phase 1.
 EXECUTABLE_JOB_TYPES = frozenset(
@@ -183,8 +212,7 @@ def validate_job_state(job_kind: str, job_type: str, status: str) -> None:
             )
         if status not in MARKER_JOB_STATUSES:
             raise ValueError(
-                f"Marker job status must be {JOB_STATUS_COMPLETED!r}, "
-                f"got {status!r}"
+                f"Marker job status must be {JOB_STATUS_COMPLETED!r}, got {status!r}"
             )
         return
 
@@ -204,22 +232,63 @@ def validate_job_state(job_kind: str, job_type: str, status: str) -> None:
         )
 
 
+def _valid_attempt_budget(attempts: object, max_attempts: object) -> bool:
+    """Return True only for a persistable attempt-counter state."""
+    if (
+        isinstance(attempts, bool)
+        or not isinstance(attempts, int)
+        or isinstance(max_attempts, bool)
+        or not isinstance(max_attempts, int)
+    ):
+        return False
+    return (
+        MIN_ATTEMPTS <= attempts <= max_attempts and 1 <= max_attempts <= MAX_ATTEMPTS
+    )
+
+
+def validate_attempt_budget(attempts: object, max_attempts: object) -> None:
+    """Raise ValueError unless the attempt counters are persistable.
+
+    - ``attempts`` is the number of execution starts/claims already consumed.
+      Negative counts, booleans, and non-integers are rejected.
+    - ``max_attempts`` is the total number of starts allowed, including the
+      first. It must be an integer in ``[1, MAX_ATTEMPTS]``.
+    - ``attempts`` may equal ``max_attempts`` (the budget is used up) but may
+      never exceed it.
+
+    This is the ORM-listener counterpart of ``ck_jobs_attempt_budget``.
+    """
+    if not _valid_attempt_budget(attempts, max_attempts):
+        raise ValueError(
+            "Invalid attempt budget: "
+            f"attempts={attempts!r}, max_attempts={max_attempts!r}"
+        )
+
+
 def can_automatically_retry(
     attempts: int,
     max_attempts: int,
     *,
     retryable: bool = True,
 ) -> bool:
-    """Return True when an automatic retry is still within the attempt budget.
+    """Return True when another execution start is still within the budget.
+
+    ``attempts`` counts starts/claims already consumed; ``max_attempts`` is the
+    total starts allowed, including the first. A fresh job with
+    ``max_attempts=1`` therefore has budget for exactly one start:
+    ``can_automatically_retry(0, 1)`` is True, while
+    ``can_automatically_retry(1, 1)`` is False. Invalid or corrupt counters fail
+    closed instead of granting an extra attempt.
 
     Non-retryable failures never qualify, even when attempts remain.
     """
     if not retryable:
         return False
-    try:
-        return int(attempts) < int(max_attempts)
-    except (TypeError, ValueError):
+    if not _valid_attempt_budget(attempts, max_attempts):
+        # ``max_attempts=0`` is also the fail-closed sentinel used by callers
+        # that omit the persisted budget.
         return False
+    return attempts < max_attempts
 
 
 def next_failure_status(
@@ -272,23 +341,27 @@ def can_transition_executable_status(
     new: str,
     *,
     attempts: int = 0,
-    max_attempts: int = 3,
+    max_attempts: int = 0,
     retryable: bool = True,
     manual: bool = False,
 ) -> bool:
     """Return True when an executable-job status transition is allowed.
 
     ``failed -> queued`` and ``running -> queued`` are automatic retries and
-    require the attempt budget to remain. ``cancelled -> queued`` and
-    ``exhausted -> queued`` require ``manual=True``. ``running -> exhausted``
-    is allowed only when the job is not eligible for an automatic retry (or by
-    an explicit manual action), so a permanent failure cannot bypass the
-    attempt budget.
+    require another execution start within the budget. ``attempts`` counts
+    starts already consumed, so a failed first start has ``attempts=1``;
+    lease/reaper requeues must not increment it again. ``cancelled -> queued``
+    and ``exhausted -> queued`` require ``manual=True``. ``running ->
+    exhausted`` is allowed only when the job is not eligible for an automatic
+    retry (or by an explicit manual action), so a permanent failure cannot
+    bypass the attempt budget.
+
+    ``max_attempts`` defaults to ``0`` - no automatic retry budget - so a
+    caller that forgets to pass the persisted budget fails closed instead of
+    silently retrying up to an arbitrary limit. Callers evaluating a retry
+    transition must pass the job's stored ``max_attempts``.
     """
-    if (
-        current not in EXECUTABLE_JOB_STATUSES
-        or new not in EXECUTABLE_JOB_STATUSES
-    ):
+    if current not in EXECUTABLE_JOB_STATUSES or new not in EXECUTABLE_JOB_STATUSES:
         return False
 
     if new == JOB_STATUS_QUEUED:
@@ -313,11 +386,15 @@ def validate_executable_status_transition(
     new: str,
     *,
     attempts: int = 0,
-    max_attempts: int = 3,
+    max_attempts: int = 0,
     retryable: bool = True,
     manual: bool = False,
 ) -> None:
-    """Raise ValueError for an illegal executable-job status transition."""
+    """Raise ValueError for an illegal executable-job status transition.
+
+    ``max_attempts`` defaults to ``0``; pass the job's persisted budget for
+    retry transitions.
+    """
     if not can_transition_executable_status(
         current,
         new,

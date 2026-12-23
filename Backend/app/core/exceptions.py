@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -59,7 +61,7 @@ class UnauthorizedError(AppException):
     status_code = status.HTTP_401_UNAUTHORIZED
     code = "unauthorized"
     message = "Authentication is required."
-    headers = {"WWW-Authenticate": "Bearer"}
+    headers: ClassVar[dict[str, str] | None] = {"WWW-Authenticate": "Bearer"}
 
 
 class ForbiddenError(AppException):
@@ -142,6 +144,28 @@ class CSRFError(AppException):
     status_code = status.HTTP_403_FORBIDDEN
     code = "csrf_validation_failed"
     message = "CSRF validation failed."
+
+
+class JobEnqueueValidationError(AppException):
+    """An executable-job enqueue request failed validation.
+
+    Messages are deliberately generic: callers often handle user-influenced
+    identifiers, and the service never echoes payload values or secrets.
+    """
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = "job_enqueue_invalid"
+    message = "The job enqueue request is invalid."
+
+
+class JobIdempotencyConflictError(AppException):
+    """An idempotency key was reused for a different job operation."""
+
+    status_code = status.HTTP_409_CONFLICT
+    code = "job_idempotency_conflict"
+    message = (
+        "The idempotency key is already associated with a different job operation."
+    )
 
 
 def _error_response(
@@ -228,9 +252,7 @@ async def validation_exception_handler(
     )
 
 
-async def unhandled_exception_handler(
-    request: Request, exc: Exception
-) -> JSONResponse:
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.exception(
         "Unhandled %s on %s %s",
         type(exc).__name__,

@@ -1,13 +1,11 @@
-
 from logging.config import fileConfig
 
+import app.models  # noqa: F401
 from alembic import context
-from sqlalchemy import engine_from_config, pool
-
 from app.core.config import settings
 from app.database.base import Base
-import app.models
-
+from app.database.connection import create_configured_engine
+from sqlalchemy import pool
 
 config = context.config
 
@@ -34,14 +32,8 @@ def run_migrations_offline():
 
 
 def run_migrations_online():
-    config.set_main_option(
-        "sqlalchemy.url",
-        settings.DATABASE_URL.replace("%", "%%")
-    )
-
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section),
-        prefix="sqlalchemy.",
+    connectable = create_configured_engine(
+        settings.DATABASE_URL,
         poolclass=pool.NullPool,
     )
 

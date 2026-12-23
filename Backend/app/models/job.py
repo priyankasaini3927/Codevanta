@@ -1,9 +1,9 @@
 from sqlalchemy import (
+    JSON,
     CheckConstraint,
     DateTime,
     Index,
     Integer,
-    JSON,
     String,
     Text,
     event,
@@ -18,6 +18,8 @@ from app.core.job_lifecycle import (
     JOB_KIND_MARKER,
     MARKER_JOB_STATUSES,
     MARKER_JOB_TYPES,
+    MAX_ATTEMPTS,
+    validate_attempt_budget,
     validate_job_state,
 )
 from app.database.base import Base
@@ -26,6 +28,21 @@ from app.database.base import Base
 def _sql_in_list(values: frozenset[str]) -> str:
     """Render a small, trusted constant set as a SQL ``IN`` list."""
     return ", ".join("'" + value.replace("'", "''") + "'" for value in sorted(values))
+
+
+# MySQL's default ``utf8mb4_unicode_ci`` makes ``=``/``IN`` comparisons and
+# unique indexes case-insensitive. The binary collation restores the exact
+# semantics enforced by the Python validators. The variant keeps SQLite and
+# other backends on their native binary/default collation so in-memory tests
+# do not need a custom collation registered.
+MYSQL_BINARY_COLLATION = "utf8mb4_bin"
+
+
+def _exact_string(length: int):
+    return String(length).with_variant(
+        String(length, collation=MYSQL_BINARY_COLLATION),
+        "mysql",
+    )
 
 
 # Mirrors ``app.core.job_lifecycle.validate_job_state`` at the database level.
@@ -44,6 +61,16 @@ _KIND_TYPE_STATUS_CHECK = (
     ")"
 )
 
+# ``attempts`` counts execution starts/claims already consumed. A fresh row is
+# ``(0, n)`` with ``n >= 1``; a claimed-once row with a one-start budget is
+# ``(1, 1)``. Lease/reaper requeues must not increment ``attempts`` again.
+_ATTEMPT_BUDGET_CHECK = (
+    "(attempts >= 0"
+    " AND max_attempts >= 1"
+    f" AND max_attempts <= {MAX_ATTEMPTS}"
+    " AND attempts <= max_attempts)"
+)
+
 
 class Job(Base):
     __tablename__ = "jobs"
@@ -58,6 +85,10 @@ class Job(Base):
             _KIND_TYPE_STATUS_CHECK,
             name="ck_jobs_kind_type_status",
         ),
+        CheckConstraint(
+            _ATTEMPT_BUDGET_CHECK,
+            name="ck_jobs_attempt_budget",
+        ),
     )
 
     id: Mapped[str] = mapped_column(
@@ -71,12 +102,12 @@ class Job(Base):
     # contract migration removes that default; the final model has no default,
     # so new rows must be classified explicitly by application code.
     job_kind: Mapped[str] = mapped_column(
-        String(20),
+        _exact_string(20),
         nullable=False,
     )
 
     job_type: Mapped[str] = mapped_column(
-        String(100),
+        _exact_string(100),
         nullable=False,
     )
 
@@ -86,7 +117,7 @@ class Job(Base):
     )
 
     status: Mapped[str] = mapped_column(
-        String(30),
+        _exact_string(30),
         nullable=False,
     )
 
@@ -165,12 +196,18 @@ class Job(Base):
         nullable=True,
     )
 
+    # Binary collation is part of the uniqueness contract: keys that differ
+    # only by case are distinct operations and must not collide.
     idempotency_key: Mapped[str | None] = mapped_column(
-        String(255),
+        _exact_string(255),
         unique=True,
         nullable=True,
     )
 
+    # Persisted datetimes are naive UTC throughout. ``func.now()`` is safe
+    # because app.database.connection forces every MySQL session to UTC; it
+    # must not be changed to a local-time default without updating that
+    # invariant. See migration fb53ea268b0f for the original server defaults.
     created_at: Mapped[DateTime] = mapped_column(
         DateTime,
         server_default=func.now(),
@@ -190,14 +227,27 @@ class Job(Base):
     )
 
 
+def _validate_job_budget(target: Job) -> None:
+    """Validate the effective counters before SQLAlchemy applies Python defaults."""
+    attempts = target.attempts
+    max_attempts = target.max_attempts
+    if attempts is None:
+        attempts = Job.__table__.c.attempts.default.arg
+    if max_attempts is None:
+        max_attempts = Job.__table__.c.max_attempts.default.arg
+    validate_attempt_budget(attempts, max_attempts)
+
+
 # Persistence-boundary enforcement. The database CHECK is the second line of
 # defence; these listeners fail closed before an invalid row reaches the DB and
 # produce a clear application error.
 @event.listens_for(Job, "before_insert")
 def _validate_job_state_on_insert(mapper, connection, target: Job) -> None:
     validate_job_state(target.job_kind, target.job_type, target.status)
+    _validate_job_budget(target)
 
 
 @event.listens_for(Job, "before_update")
 def _validate_job_state_on_update(mapper, connection, target: Job) -> None:
     validate_job_state(target.job_kind, target.job_type, target.status)
+    _validate_job_budget(target)

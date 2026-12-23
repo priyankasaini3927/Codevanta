@@ -1,11 +1,6 @@
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import create_engine, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
-
 from app.core.job_lifecycle import (
     EXECUTABLE_JOB_STATUSES,
     EXECUTABLE_JOB_TYPES,
@@ -21,9 +16,10 @@ from app.core.job_lifecycle import (
     JOB_STATUS_SUCCEEDED,
     MANUAL_REQUEUE_ATTEMPT_VALUE,
     MARKER_JOB_STATUSES,
-    MARKER_JOB_TYPES,
     MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
     MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+    MARKER_JOB_TYPES,
+    MAX_ATTEMPTS,
     can_automatically_retry,
     can_manually_requeue,
     can_transition_executable_status,
@@ -32,12 +28,19 @@ from app.core.job_lifecycle import (
     is_terminal_executable_status,
     manual_requeue_values,
     next_failure_status,
+    validate_attempt_budget,
     validate_executable_status_transition,
     validate_job_kind,
     validate_job_state,
     validate_job_status_for_kind,
 )
 from app.models.job import Job
+from sqlalchemy import create_engine, select
+from sqlalchemy.dialects import mysql
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateTable
 
 
 def test_job_kind_and_status_constants_are_consistent() -> None:
@@ -99,8 +102,16 @@ def test_executable_statuses_only() -> None:
 @pytest.mark.parametrize(
     ("kind", "job_type", "status"),
     [
-        (JOB_KIND_MARKER, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_COMPLETED),
-        (JOB_KIND_MARKER, MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM, JOB_STATUS_COMPLETED),
+        (
+            JOB_KIND_MARKER,
+            MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+            JOB_STATUS_COMPLETED,
+        ),
+        (
+            JOB_KIND_MARKER,
+            MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
+            JOB_STATUS_COMPLETED,
+        ),
         (JOB_KIND_EXECUTABLE, "repo_snapshot_sync", JOB_STATUS_QUEUED),
         (JOB_KIND_EXECUTABLE, "analysis_run", JOB_STATUS_EXHAUSTED),
     ],
@@ -116,8 +127,16 @@ def test_validate_job_state_accepts_coherent_states(
     [
         (JOB_KIND_MARKER, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_RUNNING),
         (JOB_KIND_MARKER, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_QUEUED),
-        (JOB_KIND_EXECUTABLE, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_QUEUED),
-        (JOB_KIND_EXECUTABLE, MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM, JOB_STATUS_QUEUED),
+        (
+            JOB_KIND_EXECUTABLE,
+            MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+            JOB_STATUS_QUEUED,
+        ),
+        (
+            JOB_KIND_EXECUTABLE,
+            MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
+            JOB_STATUS_QUEUED,
+        ),
         ("unknown", MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_COMPLETED),
         (JOB_KIND_MARKER, "unknown_type", JOB_STATUS_COMPLETED),
         (JOB_KIND_EXECUTABLE, "unknown_type", JOB_STATUS_QUEUED),
@@ -125,6 +144,24 @@ def test_validate_job_state_accepts_coherent_states(
     ],
 )
 def test_validate_job_state_rejects_invalid_combinations(
+    kind: str, job_type: str, status: str
+) -> None:
+    with pytest.raises(ValueError):
+        validate_job_state(kind, job_type, status)
+
+
+@pytest.mark.parametrize(
+    ("kind", "job_type", "status"),
+    [
+        ("Marker", MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_COMPLETED),
+        (JOB_KIND_MARKER, "Github_Webhook_Delivery", JOB_STATUS_COMPLETED),
+        (JOB_KIND_MARKER, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, "COMPLETED"),
+        ("EXECUTABLE", "repo_snapshot_sync", JOB_STATUS_QUEUED),
+        (JOB_KIND_EXECUTABLE, "Repo_Snapshot_Sync", JOB_STATUS_QUEUED),
+        (JOB_KIND_EXECUTABLE, "repo_snapshot_sync", "QUEUED"),
+    ],
+)
+def test_validate_job_state_rejects_uppercase_variants(
     kind: str, job_type: str, status: str
 ) -> None:
     with pytest.raises(ValueError):
@@ -178,6 +215,102 @@ def test_exhausted_budget_blocks_automatic_retry() -> None:
         max_attempts=3,
         retryable=False,
     )
+
+
+@pytest.mark.parametrize("attempts", [3, 4, 10])
+def test_attempts_at_or_above_budget_block_automatic_retry(attempts: int) -> None:
+    assert not can_automatically_retry(attempts, 3)
+    assert next_failure_status(attempts, 3) == JOB_STATUS_EXHAUSTED
+    for current in (JOB_STATUS_FAILED, JOB_STATUS_RUNNING):
+        assert not can_transition_executable_status(
+            current,
+            JOB_STATUS_QUEUED,
+            attempts=attempts,
+            max_attempts=3,
+        )
+
+
+def test_zero_max_attempts_allows_no_automatic_retry() -> None:
+    assert not can_automatically_retry(0, 0)
+    assert next_failure_status(0, 0) == JOB_STATUS_EXHAUSTED
+    for current in (JOB_STATUS_FAILED, JOB_STATUS_RUNNING):
+        assert not can_transition_executable_status(
+            current,
+            JOB_STATUS_QUEUED,
+            attempts=0,
+            max_attempts=0,
+        )
+    # With no budget, a running job that cannot be retried may exhaust.
+    assert can_transition_executable_status(
+        JOB_STATUS_RUNNING,
+        JOB_STATUS_EXHAUSTED,
+        attempts=0,
+        max_attempts=0,
+    )
+
+
+def test_attempt_counter_semantics_match_execution_starts() -> None:
+    # attempts counts execution starts/claims already consumed; max_attempts
+    # includes the first start. A fresh job still has its first start available.
+    assert can_automatically_retry(0, 1)
+    assert not can_automatically_retry(1, 1)
+    assert can_automatically_retry(0, 2)
+    assert can_automatically_retry(1, 2)
+    assert not can_automatically_retry(2, 2)
+
+    # Lease recovery requeues an already-counted start without incrementing.
+    assert not can_automatically_retry(1, 1)
+    assert next_failure_status(1, 1) == JOB_STATUS_EXHAUSTED
+
+
+def test_invalid_attempt_budgets_fail_closed() -> None:
+    assert not can_automatically_retry(-1, 3)
+    assert not can_automatically_retry(0, 0)
+    assert not can_automatically_retry(2, 1)
+    assert not can_automatically_retry(0, MAX_ATTEMPTS + 1)
+    assert not can_automatically_retry(True, 1)
+    assert next_failure_status(-1, 3) == JOB_STATUS_EXHAUSTED
+
+
+@pytest.mark.parametrize(
+    ("attempts", "max_attempts"),
+    [
+        (-1, 3),
+        (2, 1),
+        (0, 0),
+        (0, -1),
+        (0, MAX_ATTEMPTS + 1),
+        (True, 1),
+        (0, True),
+        (1.5, 3),
+        (0, "3"),
+    ],
+)
+def test_validate_attempt_budget_rejects_invalid_states(
+    attempts: object,
+    max_attempts: object,
+) -> None:
+    with pytest.raises(ValueError):
+        validate_attempt_budget(attempts, max_attempts)
+
+
+@pytest.mark.parametrize(
+    ("attempts", "max_attempts"),
+    [(0, 1), (1, 1), (0, 3), (2, 3), (0, MAX_ATTEMPTS)],
+)
+def test_validate_attempt_budget_accepts_persistable_states(
+    attempts: int,
+    max_attempts: int,
+) -> None:
+    validate_attempt_budget(attempts, max_attempts)
+
+
+def test_retry_transition_without_explicit_budget_fails_closed() -> None:
+    for current in (JOB_STATUS_FAILED, JOB_STATUS_RUNNING):
+        assert not can_transition_executable_status(
+            current,
+            JOB_STATUS_QUEUED,
+        )
 
 
 def test_cancelled_and_exhausted_require_manual_requeue() -> None:
@@ -318,6 +451,84 @@ def test_job_model_declares_kind_type_status_check_constraint() -> None:
     assert "ck_jobs_kind_type_status" in checks
 
 
+def test_job_model_declares_attempt_budget_check_constraint() -> None:
+    checks = {
+        constraint.name: str(constraint.sqltext)
+        for constraint in Job.__table__.constraints
+        if constraint.__class__.__name__ == "CheckConstraint"
+    }
+    expression = checks["ck_jobs_attempt_budget"]
+    assert "attempts >= 0" in expression
+    assert "max_attempts >= 1" in expression
+    assert f"max_attempts <= {MAX_ATTEMPTS}" in expression
+    assert "attempts <= max_attempts" in expression
+
+
+def test_mysql_model_ddl_uses_binary_collation_for_exact_columns() -> None:
+    ddl = str(CreateTable(Job.__table__).compile(dialect=mysql.dialect()))
+    for column in ("idempotency_key", "job_kind", "job_type", "status"):
+        assert f"{column} VARCHAR" in ddl
+    assert ddl.count("COLLATE utf8mb4_bin") >= 4
+
+
+@pytest.mark.parametrize(
+    ("kind", "job_type", "status"),
+    [
+        ("MARKER", MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_COMPLETED),
+        (JOB_KIND_MARKER, "GITHUB_WEBHOOK_DELIVERY", JOB_STATUS_COMPLETED),
+        (JOB_KIND_MARKER, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, "COMPLETED"),
+        ("EXECUTABLE", "repo_snapshot_sync", JOB_STATUS_QUEUED),
+        (JOB_KIND_EXECUTABLE, "REPO_SNAPSHOT_SYNC", JOB_STATUS_QUEUED),
+        (JOB_KIND_EXECUTABLE, "repo_snapshot_sync", "QUEUED"),
+    ],
+)
+def test_database_check_rejects_uppercase_lifecycle_values(
+    kind: str, job_type: str, status: str
+) -> None:
+    """SQLite's binary comparisons mirror the new MySQL binary collation."""
+    engine = _make_engine()
+    try:
+        with engine.begin() as connection, pytest.raises(IntegrityError):
+            connection.execute(
+                Job.__table__.insert().values(
+                    **_job_values(
+                        id=f"uppercase-{len(kind)}-{len(job_type)}-{len(status)}",
+                        job_kind=kind,
+                        job_type=job_type,
+                        status=status,
+                        idempotency_key=None,
+                    )
+                )
+            )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("attempts", "max_attempts"),
+    [(-1, 3), (2, 1), (0, 0), (0, MAX_ATTEMPTS + 1)],
+)
+def test_job_model_rejects_invalid_attempt_budget_on_insert(
+    attempts: int,
+    max_attempts: int,
+) -> None:
+    session = _make_session()
+    try:
+        session.add(
+            Job(
+                **_job_values(
+                    id=f"invalid-budget-{attempts}-{max_attempts}",
+                    attempts=attempts,
+                    max_attempts=max_attempts,
+                )
+            )
+        )
+        with pytest.raises(ValueError):
+            session.commit()
+    finally:
+        session.close()
+
+
 def _make_engine():
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
@@ -401,17 +612,23 @@ def test_executable_job_requires_explicit_kind_and_queued_status() -> None:
     [
         (JOB_KIND_MARKER, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_RUNNING),
         (JOB_KIND_MARKER, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_QUEUED),
-        (JOB_KIND_EXECUTABLE, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_QUEUED),
-        (JOB_KIND_EXECUTABLE, MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM, JOB_STATUS_QUEUED),
+        (
+            JOB_KIND_EXECUTABLE,
+            MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+            JOB_STATUS_QUEUED,
+        ),
+        (
+            JOB_KIND_EXECUTABLE,
+            MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
+            JOB_STATUS_QUEUED,
+        ),
         ("unknown", MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_COMPLETED),
         (JOB_KIND_MARKER, "unknown_type", JOB_STATUS_COMPLETED),
         (JOB_KIND_EXECUTABLE, "unknown_type", JOB_STATUS_QUEUED),
         (JOB_KIND_EXECUTABLE, "repo_snapshot_sync", "unknown_status"),
     ],
 )
-def test_orm_rejects_invalid_job_state(
-    kind: str, job_type: str, status: str
-) -> None:
+def test_orm_rejects_invalid_job_state(kind: str, job_type: str, status: str) -> None:
     session = _make_session()
     try:
         session.add(Job(**_job_values(job_kind=kind, job_type=job_type, status=status)))
@@ -455,8 +672,16 @@ def test_orm_update_rejects_invalid_job_state() -> None:
     [
         (JOB_KIND_MARKER, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_RUNNING),
         (JOB_KIND_MARKER, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_QUEUED),
-        (JOB_KIND_EXECUTABLE, MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_QUEUED),
-        (JOB_KIND_EXECUTABLE, MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM, JOB_STATUS_QUEUED),
+        (
+            JOB_KIND_EXECUTABLE,
+            MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+            JOB_STATUS_QUEUED,
+        ),
+        (
+            JOB_KIND_EXECUTABLE,
+            MARKER_JOB_TYPE_GITHUB_INSTALLATION_CLAIM,
+            JOB_STATUS_QUEUED,
+        ),
         ("unknown", MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY, JOB_STATUS_COMPLETED),
         (JOB_KIND_MARKER, "unknown_type", JOB_STATUS_COMPLETED),
         (JOB_KIND_EXECUTABLE, "unknown_type", JOB_STATUS_QUEUED),
@@ -469,13 +694,12 @@ def test_database_check_rejects_invalid_job_state(
     """Bypass the ORM listeners to prove the CHECK constraint is present."""
     engine = _make_engine()
     try:
-        with engine.begin() as connection:
-            with pytest.raises(IntegrityError):
-                connection.execute(
-                    Job.__table__.insert().values(
-                        **_job_values(job_kind=kind, job_type=job_type, status=status)
-                    )
+        with engine.begin() as connection, pytest.raises(IntegrityError):
+            connection.execute(
+                Job.__table__.insert().values(
+                    **_job_values(job_kind=kind, job_type=job_type, status=status)
                 )
+            )
     finally:
         engine.dispose()
 
