@@ -82,9 +82,20 @@ schema or mutate the payload.
 ### 3.2 M2 identity and compatibility notes
 
 - `user_id` is an **identity selector only**, never an authorization grant.
-  Authorization remains DB-enforced via `UserInstallationAccess`,
-  `GitHubInstallation.deleted_at`/`suspended_at`, and `Repository.installation_id`
-  + `is_active` (M3/M4).
+  Authorization is evaluated against **current database state at execution
+  time** (not enqueue time) and is DB-enforced only.
+- **M3 (ownership/eligibility):** the repository must exist, `Repository.is_active`
+  must be `TRUE`, and the explicit payload `user_id` must have a matching
+  `UserInstallationAccess` row for the installation currently associated with
+  that repository (`Repository.installation_id -> GitHubInstallation.id`).
+  Missing repository, inactive repository, missing user, or missing access
+  association fail closed with the same safe terminal error
+  `repo_snapshot_access_denied` / `Repository snapshot synchronization failed.`
+  (no existence leak). Multiple users may have valid access to one
+  installation; never infer a unique owner.
+- **M4 (installation lifecycle, exclusively):** `GitHubInstallation.deleted_at IS NULL`
+  and `GitHubInstallation.suspended_at IS NULL`. M3 does not perform lifecycle
+  validation.
 - `user_id` is not secret material and passes the secret-material checks at
   `job_enqueue_service.py:145-166`; `MAX_PAYLOAD_BYTES = 16 * 1024` (`:111`)
   is unaffected.
@@ -165,33 +176,58 @@ release the key.
 
 ---
 
-## 5. Identity, ownership and installation lifecycle
+## 5. Identity, ownership, and lifecycle boundaries
 
 - **Target handler:** `Backend/app/worker/repo_snapshot_sync_handler.py` →
   `class RepoSnapshotSyncHandler` (flat `app/worker/*` naming), with
   `job_type: str = "repo_snapshot_sync"` (exact built-in `str`,
   `registry.py:45-62`) and `def run(self, context: JobExecutionContext) -> JobExecutionResult`
   (synchronous, thread-safe on the runtime's daemon thread, non-cancellable).
-- **Identity resolution:** `user_id` selects `User(id=user_id)`;
-  `Repository(id=repository_id, is_active=True)` →
-  `GitHubInstallation(id=Repository.installation_id, deleted_at IS NULL)`.
-  The numeric GitHub installation API ID is **always derived from
-  `GitHubInstallation.installation_id`** (BigInteger, distinct from its UUID PK
-  `id`, `app/models/github_installation.py:8-67`), never from the payload.
-- **Authorization boundary (preserved):** call the existing
-  `InstallationService.get_installation_for_user(user, installation.installation_id)`
-  (`installation_service.py:492-502`) / `_owned_installation` (`:532-548`),
-  check `installation.suspended_at is None`, and verify
-  `Repository.id == repository_id`, `Repository.installation_id == installation.id`,
-  `Repository.is_active is True` (`repository_code_service.py:223-236`).
-  `UserInstallationAccess` permits multiple users per installation; no
-  single "owner" may be inferred.
-- **Lifecycle boundary:** `deleted_at IS NULL`, `suspended_at IS NULL`,
-  `Repository.is_active IS TRUE`; no installation lifecycle mutation.
+
+### 5.1 M3 — repository ownership and eligibility (DB-only, execution-time)
+
+M3 validates current database state at execution time, in a short read-only
+query/transaction, with **no GitHub API/HTTP calls**:
+
+1. `Repository` exists for `repository_id` and `Repository.is_active = TRUE`.
+2. The explicit payload `user_id` has a matching `UserInstallationAccess` row for
+   the installation currently associated with that repository:
+   `Repository.installation_id -> GitHubInstallation.id` and
+   `UserInstallationAccess.installation_id == GitHubInstallation.id` and
+   `UserInstallationAccess.user_id == user_id` (and the `User` row exists).
+3. The check uses current DB state when the handler runs (not enqueue-time
+   state), so ownership/repository changes between enqueue and execution fail
+   closed.
+
+Missing repository, inactive repository, missing user, or missing access
+association all fail closed with the same safe terminal error:
+`TerminalJobError("Repository snapshot synchronization failed.", code="repo_snapshot_access_denied")`
+(classification terminal / `JobFailureClass.TERMINAL`; no repository-existence
+leak). `user_id` is an identity selector only and never grants authorization by
+itself.
+
+`UserInstallationAccess` permits multiple users per installation
+(`app/models/user_installation_access.py:10-16`); any matching access row is
+sufficient. Never infer a unique owner. A repository is bound to exactly one
+installation via `Repository.installation_id` (`app/models/repository.py:32-36`).
+
+### 5.2 M4 — installation lifecycle validation (exclusively M4)
+
+M4 performs installation lifecycle validation after/with the M3 ownership
+boundary, before any GitHub HTTP:
+
+- `GitHubInstallation.deleted_at IS NULL`
+- `GitHubInstallation.suspended_at IS NULL`
+
+M3 does **not** perform installation lifecycle validation. M4 does **not**
+mutate installation lifecycle state. The numeric GitHub installation API ID used
+later by P2/M6 is derived only from the validated `GitHubInstallation.installation_id`
+(BigInteger, distinct from UUID PK `id`, `app/models/github_installation.py:8-67`),
+never from the payload.
 
 ---
 
-## 6. `RepositoryRetrievalContext` and session/transaction boundary (P3 — pending authorization)
+## 6. `RepositoryRetrievalContext` and session/transaction boundary (P3 — retrieval transaction split)
 
 ### 6.1 Verified problem
 
@@ -254,12 +290,13 @@ ORM object.
 ### 6.4 Exact transaction and session boundaries
 
 1. **Phase 1 — short read transaction** (`session = context.session_factory()`):
-   validate canonical `repository_id`; load `Repository`
-   (`is_active=True`) → `GitHubInstallation` (`deleted_at IS NULL`) → `User`;
-   call `InstallationService.get_installation_for_user` and check
-   `suspended_at is None`, `Repository.installation_id == installation.id`;
-   copy the six scalars into `RepositoryRetrievalContext`; end the read view
-   explicitly with `session.rollback()` then `session.close()`.
+   perform **M3** repository ownership/eligibility (DB-only, current state):
+   repository exists and `is_active = TRUE`, and payload `user_id` has a matching
+   `UserInstallationAccess` row for the repository's current installation (and
+   `User` exists). Then perform **M4** installation lifecycle validation:
+   `GitHubInstallation.deleted_at IS NULL` and `suspended_at IS NULL`. Copy the
+   six scalars into `RepositoryRetrievalContext`; end the read view explicitly
+   with `session.rollback()` then `session.close()`.
    **No GitHub HTTP occurs in this phase.**
 2. **Phase 2 — no DB session or transaction:** validate `default_branch`,
    resolve HEAD SHA (P2), then call the DB-free retrieval method (commit, tree,
@@ -407,7 +444,8 @@ using fixed safe codes/messages that satisfy `validate_error_code` /
 
 | Class | Safe error code | Cause |
 |---|---|---|
-| TERMINAL | `repo_snapshot_access_denied` | Missing/inactive `Repository`, deleted/suspended installation, missing `UserInstallationAccess`, missing `User`. |
+| TERMINAL | `repo_snapshot_access_denied` | **M3 only:** missing repository, inactive repository (`is_active` is not `TRUE`), missing user, or missing `UserInstallationAccess` for the repository's current installation. Same safe message/code for all these cases (no existence leak). |
+| TERMINAL | `repo_snapshot_access_denied` | **M4 only:** installation lifecycle denied (`GitHubInstallation.deleted_at IS NOT NULL` or `suspended_at IS NOT NULL`). Same safe message/code as M3 ownership denial (no lifecycle-state leak). |
 | TERMINAL | `repo_snapshot_owner_unavailable` | Ambiguous/invalid persisted ownership rows. |
 | TERMINAL | `repo_snapshot_ref_unavailable` | `default_branch is None`, invalid refname, 404/410 on ref endpoint. |
 | TERMINAL | `repo_snapshot_too_large` | Snapshot exceeds per-file, total, line, or serialized limits. |
@@ -433,8 +471,8 @@ Test ownership after M1/M2:
 | Microtask | Test ownership |
 |---|---|
 | M2 Validate payload (implemented) | `user_id` canonical UUID validation, `repo-snapshot:<repository_id>:<request_id>` retry/new-request behavior, `JobIdempotencyConflictError` on changed `user_id` under the same request key, secret-material checks, `AnalysisRunPayload` inheritance, compatibility negatives. |
-| M3 Validate repository ownership | Outsider `user_id`, cross-installation `repository_id`, inactive repo, missing `UserInstallationAccess`, non-canonical `repository_id` before GitHub calls. |
-| M4 Validate installation lifecycle | `deleted_at is not None`, `suspended_at is not None`, webhook deactivation/revocation, no lifecycle mutation. |
+| M3 Validate repository ownership/eligibility | DB-only, execution-time check: repo exists, `Repository.is_active = TRUE`, and payload `user_id` has `UserInstallationAccess` for the repo's current installation; missing/inactive repo, missing user, missing access, cross-installation repo, and enqueue-to-exec ownership change fail closed as terminal `repo_snapshot_access_denied` with no GitHub HTTP and no existence leak. Multiple users per installation allowed; never infer owner. |
+| M4 Validate installation lifecycle | DB-only, execution-time check: `GitHubInstallation.deleted_at IS NULL` and `suspended_at IS NULL`; deleted/suspended installation fails closed as terminal `repo_snapshot_access_denied` with no lifecycle mutation and no GitHub HTTP. |
 | M5 Implement handler (+ M6 integration) | Ref/commit resolution (P2), `RepositoryRetrievalContext` split and no DB tx during HTTP (P3), size/serialization gates (P4), `save_if_absent`, duplicate execution, logging redaction, typed success/failure results. |
 | M9 Add success tests | Successful end-to-end sync, persisted strict `RepositoryCodeSnapshot`, idempotent repeat (no duplicate artifact), new-commit snapshot. |
 | M10 Add failure tests | Full failure taxonomy (terminal vs retryable, `handler_error`, `execution_timeout`, `job.lease_lost`), inaccessible/deleted repositories, exhaustion. |
@@ -445,14 +483,14 @@ Original Day 5 task sequence and prerequisite conflicts:
 | # | Original task | Option A scope | Depends on |
 |---|---|---|---|
 | 2 | Validate payload (implemented) | Added `user_id` to `RepoSnapshotSyncPayload`, per-request enqueue key contract, schema/enqueue/docs/negative tests | M1 |
-| 3 | Validate repository ownership | `UserInstallationAccess` + `Repository.installation_id` checks | M2 |
-| 4 | Validate installation lifecycle | `deleted_at`/`suspended_at` checks | M3 |
-| 5 | Implement handler | `RepoSnapshotSyncHandler` typed results, size gates, logging | M2–M4, P2–P4 |
-| 6 | Integrate existing repository sync service | Integrate `RepositoryCodeService` DB-free single-repository path; **not** `RepositoryService.sync_repositories` | M3, P2, P3 |
-| 7 | Handle inaccessible repositories | Terminal classification, no source leakage | M4, M6 |
-| 8 | Handle deleted repositories | Terminal classification, no lifecycle mutation | M4, M6 |
+| 3 | Validate repository ownership/eligibility | Repo exists + `is_active = TRUE` + matching `UserInstallationAccess` for repo's current installation; DB-only current-state check; terminal `repo_snapshot_access_denied` (no existence leak); no GitHub HTTP; no lifecycle validation | M2 |
+| 4 | Validate installation lifecycle | `deleted_at IS NULL` and `suspended_at IS NULL` for the associated installation; DB-only current-state check; terminal `repo_snapshot_access_denied`; no lifecycle mutation; no GitHub HTTP | M3 |
+| 5 | Implement handler | `RepoSnapshotSyncHandler` typed results, size gates, logging (after M3/M4 boundaries) | M2–M4, P2–P4 |
+| 6 | Integrate existing repository sync service | Integrate `RepositoryCodeService` DB-free single-repository path; **not** `RepositoryService.sync_repositories` | M3, M4, P2, P3 |
+| 7 | Handle inaccessible repositories | Terminal classification, no source leakage (ownership/eligibility denial paths) | M3, M6 |
+| 8 | Handle deleted repositories | Terminal classification, no lifecycle mutation (installation lifecycle denial paths) | M4, M6 |
 | 9 | Add success tests | Persisted strict snapshot, idempotent repeat, moved HEAD | M5, M6, P4 |
-| 10 | Add failure tests | Terminal/retryable, inaccessible/deleted/suspended, oversize, provider/DB/timeout errors | M5–M8 |
+| 10 | Add failure tests | Terminal/retryable, ownership/eligibility, lifecycle, oversize, provider/DB/timeout errors | M5–M8 |
 | 11 | Add MySQL integration tests | Opt-in real-MySQL collation/JSON/UTC/limit tests | P4, M9, M10 |
 
 **Genuine prerequisite conflict recorded (not silently roadmapped):** P2
