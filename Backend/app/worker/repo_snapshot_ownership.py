@@ -28,6 +28,35 @@ def _access_denied() -> TerminalJobError:
     )
 
 
+def validate_repo_snapshot_ownership_in_session(
+    session: Session,
+    *,
+    repository_id: str,
+    user_id: str,
+) -> None:
+    """Ownership predicate evaluated on an existing caller-owned session.
+
+    Used by the public validator and by shared-session Phase 1 composition so
+    the ownership query is never duplicated. The caller owns session cleanup.
+    """
+    authorized_repository_id = session.scalar(
+        select(Repository.id)
+        .join(
+            UserInstallationAccess,
+            UserInstallationAccess.installation_id == Repository.installation_id,
+        )
+        .join(User, User.id == UserInstallationAccess.user_id)
+        .where(
+            Repository.id == repository_id,
+            Repository.is_active.is_(True),
+            UserInstallationAccess.user_id == user_id,
+        )
+        .limit(1)
+    )
+    if authorized_repository_id is None:
+        raise _access_denied()
+
+
 def validate_repo_snapshot_ownership(
     *,
     session_factory: Callable[[], Session],
@@ -51,22 +80,11 @@ def validate_repo_snapshot_ownership(
     """
     session = session_factory()
     try:
-        authorized_repository_id = session.scalar(
-            select(Repository.id)
-            .join(
-                UserInstallationAccess,
-                UserInstallationAccess.installation_id == Repository.installation_id,
-            )
-            .join(User, User.id == UserInstallationAccess.user_id)
-            .where(
-                Repository.id == repository_id,
-                Repository.is_active.is_(True),
-                UserInstallationAccess.user_id == user_id,
-            )
-            .limit(1)
+        validate_repo_snapshot_ownership_in_session(
+            session,
+            repository_id=repository_id,
+            user_id=user_id,
         )
-        if authorized_repository_id is None:
-            raise _access_denied()
     finally:
         session.rollback()
         session.close()

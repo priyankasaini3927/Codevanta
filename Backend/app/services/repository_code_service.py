@@ -188,6 +188,49 @@ class RepositoryFileFilterConfig:
         return self.language_by_extension.get(extension, _UNKNOWN_LANGUAGE)
 
 
+@dataclass(frozen=True, slots=True)
+class RepositoryRetrievalContext:
+    """Detached-safe primitive metadata captured in the Phase 1 read view.
+
+    No ORM instances or authorization/lifecycle fields are retained. Branch
+    validation and HEAD resolution are deferred to P2; ``default_branch`` is
+    carried through unchanged (including ``None``).
+    """
+
+    installation_api_id: int
+    repository_id: str
+    github_repo_id: int
+    repository_name: str
+    repository_full_name: str
+    default_branch: str | None
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.installation_api_id, bool)
+            or not isinstance(self.installation_api_id, int)
+            or self.installation_api_id <= 0
+        ):
+            raise ValueError("installation_api_id must be a positive integer")
+        try:
+            canonical_id = validate_repository_id(self.repository_id)
+        except ValueError:
+            raise ValueError("repository_id must be a canonical lowercase UUID") from None
+        if canonical_id != self.repository_id:
+            raise ValueError("repository_id must be a canonical lowercase UUID")
+        if (
+            isinstance(self.github_repo_id, bool)
+            or not isinstance(self.github_repo_id, int)
+            or self.github_repo_id <= 0
+        ):
+            raise ValueError("github_repo_id must be a positive integer")
+        if not isinstance(self.repository_name, str) or not self.repository_name:
+            raise ValueError("repository_name must be a non-empty string")
+        if not isinstance(self.repository_full_name, str) or not self.repository_full_name:
+            raise ValueError("repository_full_name must be a non-empty string")
+        # default_branch is intentionally not validated here (P2 owns refname
+        # validation and terminal classification, including None/non-str).
+
+
 class RepositoryCodeService:
     """Retrieve Python source files from a repository at one exact commit."""
 
@@ -236,21 +279,91 @@ class RepositoryCodeService:
             raise NotFoundError()
 
         requested_sha = self._validate_sha(commit_sha)
-        installation_api_id = installation.installation_id
         owner, repo_name = self._owner_and_repo(repository.full_name)
 
-        commit_path = self._repository_path(owner, repo_name, f"commits/{requested_sha}")
-        commit_payload = self.api_client.get_json(installation_api_id, commit_path)
-        resolved_sha, tree_sha = self._parse_commit(commit_payload, requested_sha)
+        return self._retrieve_commit_scoped(
+            api_client=self.api_client,
+            file_filter=self.file_filter,
+            installation_api_id=installation.installation_id,
+            owner=owner,
+            repo_name=repo_name,
+            repository_id=repository.id,
+            github_repo_id=repository.github_repo_id,
+            repository_name=repository.name,
+            repository_full_name=repository.full_name,
+            requested_sha=requested_sha,
+        )
 
-        tree_path = self._repository_path(owner, repo_name, f"git/trees/{tree_sha}")
-        tree_payload = self.api_client.get_json(
+    @classmethod
+    def retrieve_repository_code_for_context(
+        cls,
+        context: RepositoryRetrievalContext,
+        commit_sha: str,
+        *,
+        api_client: GitHubApiClient,
+        file_filter: RepositoryFileFilterConfig | None = None,
+    ) -> RepositoryCodeSnapshot:
+        """DB-free commit-pinned retrieval for a detached-safe context.
+
+        Opens no database session, executes no database queries, and performs
+        no ORM attribute access. P2 HEAD resolution is not performed here; the
+        caller supplies the canonical ``commit_sha``.
+        """
+        if not isinstance(context, RepositoryRetrievalContext):
+            raise TypeError("context must be a RepositoryRetrievalContext")
+        get_json = getattr(api_client, "get_json", None)
+        if not callable(get_json):
+            raise TypeError("api_client must expose a callable get_json")
+
+        requested_sha = cls._validate_sha(commit_sha)
+        owner, repo_name = cls._owner_and_repo(context.repository_full_name)
+
+        return cls._retrieve_commit_scoped(
+            api_client=api_client,
+            file_filter=file_filter or RepositoryFileFilterConfig(),
+            installation_api_id=context.installation_api_id,
+            owner=owner,
+            repo_name=repo_name,
+            repository_id=context.repository_id,
+            github_repo_id=context.github_repo_id,
+            repository_name=context.repository_name,
+            repository_full_name=context.repository_full_name,
+            requested_sha=requested_sha,
+        )
+
+    @staticmethod
+    def _retrieve_commit_scoped(
+        *,
+        api_client: GitHubApiClient,
+        file_filter: RepositoryFileFilterConfig,
+        installation_api_id: int,
+        owner: str,
+        repo_name: str,
+        repository_id: str,
+        github_repo_id: int,
+        repository_name: str,
+        repository_full_name: str,
+        requested_sha: str,
+    ) -> RepositoryCodeSnapshot:
+        """Shared DB-free GitHub retrieval core for both public entry points."""
+        commit_path = RepositoryCodeService._repository_path(
+            owner, repo_name, f"commits/{requested_sha}"
+        )
+        commit_payload = api_client.get_json(installation_api_id, commit_path)
+        resolved_sha, tree_sha = RepositoryCodeService._parse_commit(
+            commit_payload, requested_sha
+        )
+
+        tree_path = RepositoryCodeService._repository_path(
+            owner, repo_name, f"git/trees/{tree_sha}"
+        )
+        tree_payload = api_client.get_json(
             installation_api_id,
             tree_path,
             params={"recursive": "1"},
         )
-        entries = self._parse_tree(tree_payload)
-        if len(entries) > self.file_filter.max_tree_entries:
+        entries = RepositoryCodeService._parse_tree(tree_payload)
+        if len(entries) > file_filter.max_tree_entries:
             raise GitHubAppProviderError("Repository tree is too large to retrieve safely.")
 
         selected: list[tuple[str, str, int]] = []
@@ -263,20 +376,20 @@ class RepositoryCodeService:
             if not isinstance(path, str) or not path:
                 skipped.append(SkippedRepositoryFile(file_path="<invalid>", reason="invalid_tree_entry"))
                 continue
-            reason = self._filter_reason(path, entry)
+            reason = RepositoryCodeService._filter_reason_for(file_filter, path, entry)
             if reason is not None:
                 skipped.append(SkippedRepositoryFile(file_path=path, reason=reason))
                 continue
-            sha = self._validate_sha(entry.get("sha"), allow_error=True)
+            sha = RepositoryCodeService._validate_sha(entry.get("sha"), allow_error=True)
             size = entry.get("size")
             if sha is None or isinstance(size, bool) or not isinstance(size, int) or size < 0:
                 skipped.append(SkippedRepositoryFile(file_path=path, reason="invalid_tree_entry"))
                 continue
             # Enforce byte budgets before any blob request.
-            if size > self.file_filter.max_file_bytes:
+            if size > file_filter.max_file_bytes:
                 skipped.append(SkippedRepositoryFile(file_path=path, reason="oversized_file"))
                 continue
-            if size > self.file_filter.max_total_source_bytes:
+            if size > file_filter.max_total_source_bytes:
                 skipped.append(
                     SkippedRepositoryFile(file_path=path, reason="total_size_limit_exceeded")
                 )
@@ -287,16 +400,18 @@ class RepositoryCodeService:
         attempted_fetches = 0
         total_source_bytes = 0
         for path, blob_sha, size in selected:
-            if attempted_fetches >= self.file_filter.max_files:
+            if attempted_fetches >= file_filter.max_files:
                 skipped.append(SkippedRepositoryFile(file_path=path, reason="file_limit_exceeded"))
                 continue
-            if total_source_bytes + size > self.file_filter.max_total_source_bytes:
+            if total_source_bytes + size > file_filter.max_total_source_bytes:
                 skipped.append(
                     SkippedRepositoryFile(file_path=path, reason="total_size_limit_exceeded")
                 )
                 continue
             attempted_fetches += 1
-            content, failure_reason = self._fetch_source(
+            content, failure_reason = RepositoryCodeService._fetch_source_for(
+                api_client,
+                file_filter,
                 installation_api_id,
                 owner,
                 repo_name,
@@ -309,8 +424,11 @@ class RepositoryCodeService:
                 continue
             assert content is not None
             files.append(
-                self._source_file(
-                    repository=repository,
+                RepositoryCodeService._make_source_file(
+                    file_filter=file_filter,
+                    repository_id=repository_id,
+                    github_repo_id=github_repo_id,
+                    repository_name=repository_name,
                     commit_sha=resolved_sha,
                     path=path,
                     size=size,
@@ -320,10 +438,10 @@ class RepositoryCodeService:
             total_source_bytes += size
 
         return RepositoryCodeSnapshot(
-            repository_id=repository.id,
-            github_repo_id=repository.github_repo_id,
-            repository_name=repository.name,
-            repository_full_name=repository.full_name,
+            repository_id=repository_id,
+            github_repo_id=github_repo_id,
+            repository_name=repository_name,
+            repository_full_name=repository_full_name,
             commit_sha=resolved_sha,
             files=files,
             skipped_files=skipped,
@@ -399,7 +517,15 @@ class RepositoryCodeService:
         return entries
 
     def _filter_reason(self, path: str, entry: dict[str, Any]) -> str | None:
-        if len(path) > self.file_filter.max_path_length:
+        return self._filter_reason_for(self.file_filter, path, entry)
+
+    @staticmethod
+    def _filter_reason_for(
+        file_filter: RepositoryFileFilterConfig,
+        path: str,
+        entry: dict[str, Any],
+    ) -> str | None:
+        if len(path) > file_filter.max_path_length:
             return "invalid_tree_entry"
         if any(character in path for character in "\x00\r\n") or "\\" in path:
             return "invalid_tree_entry"
@@ -420,24 +546,24 @@ class RepositoryCodeService:
         directories = parts[:-1]
         for directory in directories:
             lowered = directory.lower()
-            if lowered in self.file_filter.excluded_directory_names:
+            if lowered in file_filter.excluded_directory_names:
                 return "excluded_directory"
-            if any(lowered.endswith(suffix) for suffix in self.file_filter.excluded_directory_suffixes):
+            if any(lowered.endswith(suffix) for suffix in file_filter.excluded_directory_suffixes):
                 return "excluded_directory"
 
         file_name = parts[-1]
         lowered_file_name = file_name.lower()
         extension = PurePosixPath(file_name).suffix.lower()
-        if extension not in self.file_filter.included_extensions:
+        if extension not in file_filter.included_extensions:
             return "unsupported_file"
         if any(
             lowered_file_name.endswith(suffix)
-            for suffix in self.file_filter.generated_file_suffixes
+            for suffix in file_filter.generated_file_suffixes
         ):
             return "generated_file"
         if any(
             fnmatch.fnmatchcase(lowered_file_name, pattern)
-            for pattern in self.file_filter.generated_file_patterns
+            for pattern in file_filter.generated_file_patterns
         ):
             return "generated_file"
         return None
@@ -451,12 +577,36 @@ class RepositoryCodeService:
         blob_sha: str,
         expected_size: int,
     ) -> tuple[str | None, str | None]:
+        return self._fetch_source_for(
+            self.api_client,
+            self.file_filter,
+            installation_id,
+            owner,
+            repo_name,
+            path,
+            blob_sha,
+            expected_size,
+        )
+
+    @staticmethod
+    def _fetch_source_for(
+        api_client: GitHubApiClient,
+        file_filter: RepositoryFileFilterConfig,
+        installation_id: int,
+        owner: str,
+        repo_name: str,
+        path: str,
+        blob_sha: str,
+        expected_size: int,
+    ) -> tuple[str | None, str | None]:
         del path  # Kept in the call signature for readability; never logged.
-        blob_path = self._repository_path(owner, repo_name, f"git/blobs/{blob_sha}")
+        blob_path = RepositoryCodeService._repository_path(
+            owner, repo_name, f"git/blobs/{blob_sha}"
+        )
         try:
             # A missing blob is a per-file condition. Authentication, rate-limit,
             # transport and server failures remain generic provider errors.
-            payload = self.api_client.get_json(
+            payload = api_client.get_json(
                 installation_id,
                 blob_path,
                 allow_missing=True,
@@ -467,7 +617,7 @@ class RepositoryCodeService:
 
         if not isinstance(payload, dict) or payload.get("encoding") != "base64":
             return None, "unsupported_encoding"
-        returned_sha = self._validate_sha(payload.get("sha"), allow_error=True)
+        returned_sha = RepositoryCodeService._validate_sha(payload.get("sha"), allow_error=True)
         if returned_sha != blob_sha:
             return None, "blob_sha_mismatch"
         encoded = payload.get("content")
@@ -494,7 +644,7 @@ class RepositoryCodeService:
             or expected_size != len(decoded)
         ):
             return None, "size_mismatch"
-        if len(decoded) > self.file_filter.max_file_bytes:
+        if len(decoded) > file_filter.max_file_bytes:
             return None, "oversized_file"
 
         try:
@@ -514,18 +664,41 @@ class RepositoryCodeService:
         size: int,
         content: str,
     ) -> RepositorySourceFile:
-        parts = path.split("/")
-        file_name = parts[-1]
-        extension = PurePosixPath(file_name).suffix.lower()
-        return RepositorySourceFile(
+        return self._make_source_file(
+            file_filter=self.file_filter,
             repository_id=repository.id,
             github_repo_id=repository.github_repo_id,
             repository_name=repository.name,
             commit_sha=commit_sha,
+            path=path,
+            size=size,
+            content=content,
+        )
+
+    @staticmethod
+    def _make_source_file(
+        *,
+        file_filter: RepositoryFileFilterConfig,
+        repository_id: str,
+        github_repo_id: int,
+        repository_name: str,
+        commit_sha: str,
+        path: str,
+        size: int,
+        content: str,
+    ) -> RepositorySourceFile:
+        parts = path.split("/")
+        file_name = parts[-1]
+        extension = PurePosixPath(file_name).suffix.lower()
+        return RepositorySourceFile(
+            repository_id=repository_id,
+            github_repo_id=github_repo_id,
+            repository_name=repository_name,
+            commit_sha=commit_sha,
             file_path=path,
             file_name=file_name,
             file_extension=extension,
-            detected_language=self.file_filter.language_for(extension),
+            detected_language=file_filter.language_for(extension),
             file_size=size,
             source_content=content,
             directory_hierarchy=parts[:-1],

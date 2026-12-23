@@ -27,6 +27,34 @@ def _access_denied() -> TerminalJobError:
     )
 
 
+def validate_repo_snapshot_installation_lifecycle_in_session(
+    session: Session,
+    *,
+    repository_id: str,
+) -> None:
+    """Lifecycle predicate evaluated on an existing caller-owned session.
+
+    Used by the public validator and by shared-session Phase 1 composition so
+    the lifecycle query is never duplicated. The caller owns session cleanup.
+    """
+    eligible_installation_id = session.scalar(
+        select(GitHubInstallation.id)
+        .select_from(Repository)
+        .join(
+            GitHubInstallation,
+            GitHubInstallation.id == Repository.installation_id,
+        )
+        .where(
+            Repository.id == repository_id,
+            GitHubInstallation.deleted_at.is_(None),
+            GitHubInstallation.suspended_at.is_(None),
+        )
+        .limit(1)
+    )
+    if eligible_installation_id is None:
+        raise _access_denied()
+
+
 def validate_repo_snapshot_installation_lifecycle(
     *,
     session_factory: Callable[[], Session],
@@ -48,22 +76,10 @@ def validate_repo_snapshot_installation_lifecycle(
     """
     session = session_factory()
     try:
-        eligible_installation_id = session.scalar(
-            select(GitHubInstallation.id)
-            .select_from(Repository)
-            .join(
-                GitHubInstallation,
-                GitHubInstallation.id == Repository.installation_id,
-            )
-            .where(
-                Repository.id == repository_id,
-                GitHubInstallation.deleted_at.is_(None),
-                GitHubInstallation.suspended_at.is_(None),
-            )
-            .limit(1)
+        validate_repo_snapshot_installation_lifecycle_in_session(
+            session,
+            repository_id=repository_id,
         )
-        if eligible_installation_id is None:
-            raise _access_denied()
     finally:
         try:
             session.rollback()
