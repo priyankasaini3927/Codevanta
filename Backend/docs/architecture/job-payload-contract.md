@@ -21,29 +21,33 @@ The enqueue service maintains the mapping between executable job types and their
 
 Model: `RepoSnapshotSyncPayload`
 
-Required field:
+Required fields:
 
 | Field | Type | Validation |
 |---|---|---|
 | `repository_id` | `str` | Exactly 36 characters; canonical lowercase UUID. |
+| `user_id` | `str` | Exactly 36 characters; canonical lowercase UUID. |
 
 The repository identifier targets an existing `repositories` row through its `String(36)` primary key.
 
-Validation parses the value as a UUID and verifies that its string representation exactly matches the supplied value.
+The user identifier selects the requesting user identity (`User.id`) for worker-side authorization checks. It is an identity selector only, never an authorization grant; database ownership, installation lifecycle, and repository active checks remain authoritative.
 
-Uppercase UUIDs and non-canonical UUID representations are rejected.
+Validation parses each UUID value and verifies that its string representation exactly matches the supplied value.
+
+Uppercase UUIDs and non-canonical UUID representations are rejected for both fields.
 
 ## Analysis run payload
 
 Model: `AnalysisRunPayload`
 
-This model inherits `RepoSnapshotSyncPayload`.
+This model inherits `RepoSnapshotSyncPayload`, including mandatory `user_id`.
 
 Required fields:
 
 | Field | Type | Validation |
 |---|---|---|
 | `repository_id` | `str` | Inherited canonical lowercase UUID validation. |
+| `user_id` | `str` | Inherited canonical lowercase UUID validation. |
 | `commit_sha` | `str` | Exactly 40 or 64 hexadecimal characters. |
 
 The commit SHA supports:
@@ -67,9 +71,10 @@ Consequences:
 
 1. Unknown fields are rejected.
 2. Implicit type coercion is disabled.
-3. Repository identifiers must be supplied as strings.
+3. Repository and user identifiers must be supplied as strings.
 4. Invalid commit SHA formats are rejected.
-5. Invalid repository UUID representations are rejected.
+5. Invalid repository and user UUID representations are rejected.
+6. Missing `user_id` is rejected for both executable job types.
 
 Validation failures must not be bypassed by callers or worker handlers.
 
@@ -128,3 +133,5 @@ Changes to executable payload contracts require:
 6. Updating this document when the contract changes.
 
 Existing persisted jobs must remain processable when introducing payload schema changes, or an explicit compatibility/migration strategy must be provided.
+
+For the M2 addition of mandatory `user_id`, `ClaimedJob` revalidates payloads through the registered model on claim, so any persisted executable row without `user_id` fails closed and must be resolved by an explicit operator-approved cleanup or backfill before deployment. Request identity is carried in the producer-owned `idempotency_key` (`repo-snapshot:<repository_id>:<request_id>`), never in the payload: retries of one logical request reuse the key and payload, while genuinely new sync requests use a fresh `request_id`.

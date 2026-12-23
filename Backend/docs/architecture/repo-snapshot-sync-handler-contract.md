@@ -44,7 +44,7 @@ All line references below are to the repository state at M1
 | Component | Verified location and facts |
 |---|---|
 | `Job` | `Backend/app/models/job.py:75-227`: no `user_id` column; `payload` is `sa.JSON()` (`:114-117`); `idempotency_key` is `_exact_string(255)`, `unique=True`, `nullable=True` (`:199-205`); naive UTC timestamps (`:207-209`). |
-| `RepoSnapshotSyncPayload` | `Backend/app/schemas/job.py:35-54`: `ConfigDict(extra="forbid", strict=True)`; only `repository_id` (36-char canonical lowercase UUID). `AnalysisRunPayload` inherits it and adds `commit_sha` (`:57-69`). |
+| `RepoSnapshotSyncPayload` | `Backend/app/schemas/job.py:37-61` (M2): `ConfigDict(extra="forbid", strict=True)`; `repository_id` and `user_id` (both 36-char canonical lowercase UUIDs, shared `_validate_canonical_uuid` at `:51-61`). `AnalysisRunPayload` inherits both and adds `commit_sha` (`:64-76`). |
 | `_PAYLOAD_MODELS` | `Backend/app/worker/contracts.py:48-51` and `Backend/app/services/job_enqueue_service.py:140-143`: map `repo_snapshot_sync` and `analysis_run` to their schemas. |
 | `enqueue_executable_job` | `Backend/app/services/job_enqueue_service.py:169-198`: `(db, job_type, payload, idempotency_key, max_attempts)`; no user or `request_id` parameter; caller owns the transaction. Key pattern at `:127-129`, max length at `:114`, `_resolve_existing` at `:415-436`, existing-job return at `:214-218`. Canonical JSON byte convention at `:354-369`. |
 | `HandlerRegistry` | `Backend/app/worker/registry.py:45-62` (`_validate_handler`), `:65-106` (`HandlerRegistry`, `get_handler`); requires an instance, exact built-in `str` `job_type`, callable `run`. |
@@ -68,33 +68,35 @@ All line references below are to the repository state at M1
 
 ## 3. Payload contract
 
-### 3.1 Current (verified, M1-bound)
+### 3.1 Current (M2 implemented)
 
-`RepoSnapshotSyncPayload` is `{"repository_id": <canonical lowercase UUID>}`
-(`app/schemas/job.py:35-54`). `AnalysisRunPayload` inherits `repository_id` and
-adds `commit_sha` (`:57-69`). `ClaimedJob` freezes and revalidates the payload
-on construction (`app/worker/contracts.py:184-195,229`); the handler does not
-re-validate schema or mutate the payload.
+`RepoSnapshotSyncPayload` is
+`{"repository_id": <canonical lowercase UUID>, "user_id": <canonical lowercase UUID>}`
+(`app/schemas/job.py:37-61`, `ConfigDict(extra="forbid", strict=True)` at `:40`;
+shared `_validate_canonical_uuid` at `:51-61`). `analysis_run` payloads are `{"repository_id",
+"user_id", "commit_sha"}` via `AnalysisRunPayload` inheritance (`:64-76`).
+`ClaimedJob` freezes and revalidates the payload on construction
+(`app/worker/contracts.py:184-195,229`); the handler does not re-validate
+schema or mutate the payload.
 
-### 3.2 Proposed for M2 (not implemented in M1)
-
-Extend `RepoSnapshotSyncPayload` with `user_id: str` (canonical lowercase
-UUID, same validator as `repository_id`; `extra="forbid"`, `strict=True`).
-`AnalysisRunPayload` inherits it automatically.
+### 3.2 M2 identity and compatibility notes
 
 - `user_id` is an **identity selector only**, never an authorization grant.
   Authorization remains DB-enforced via `UserInstallationAccess`,
   `GitHubInstallation.deleted_at`/`suspended_at`, and `Repository.installation_id`
-  + `is_active`.
+  + `is_active` (M3/M4).
 - `user_id` is not secret material and passes the secret-material checks at
   `job_enqueue_service.py:145-166`; `MAX_PAYLOAD_BYTES = 16 * 1024` (`:111`)
   is unaffected.
-- `RepoSnapshotSyncPayload` has **no `commit_sha`**; the snapshot represents
-  the current default-branch HEAD resolved at execution time (P2).
-- M2 must update `app/schemas/job.py`, enqueue docstrings/docs, tests, and
-  explicitly document compatibility for any pre-existing queued payloads
-  (`job-payload-contract.md:119-130`). No executable producers currently
-  exist, so compatibility risk is low but must be reviewed, not assumed.
+- `RepoSnapshotSyncPayload` has **no `commit_sha` or `request_id`**; the
+  snapshot represents the current default-branch HEAD resolved at execution
+  time (P2), and `request_id` is producer-owned in the idempotency key (§4.3).
+- M2 updated `app/schemas/job.py`, enqueue docstrings/docs, and tests. Because
+  `ClaimedJob` revalidates on claim, any pre-existing persisted executable row
+  without `user_id` fails closed and requires an explicit operator-approved
+  cleanup or backfill (`job-payload-contract.md:119-140`). Before M2, the
+  known local development and test databases were verified to have zero such
+  rows after an operator-approved removal of one legacy queued test row.
 
 ---
 
@@ -423,13 +425,14 @@ policy; `TERMINAL` exhausts unconditionally. Handlers never write `jobs` fields.
 
 M1's test file (`Backend/tests/test_repo_snapshot_sync_handler_contract.py`)
 tests **only currently existing interfaces** and passes against the current
-codebase with zero imports of future features.
+codebase with zero imports of future features. M2 updated its baseline payload
+assertions to the post-M2 contract.
 
-Tests deferred out of M1:
+Test ownership after M1/M2:
 
 | Microtask | Test ownership |
 |---|---|
-| M2 Validate payload | `user_id` canonical UUID validation, `repo-snapshot:<repository_id>:<request_id>` retry/new-request behavior, `JobIdempotencyConflictError` on request reuse, secret-material checks, `AnalysisRunPayload` inheritance, compatibility negatives. |
+| M2 Validate payload (implemented) | `user_id` canonical UUID validation, `repo-snapshot:<repository_id>:<request_id>` retry/new-request behavior, `JobIdempotencyConflictError` on changed `user_id` under the same request key, secret-material checks, `AnalysisRunPayload` inheritance, compatibility negatives. |
 | M3 Validate repository ownership | Outsider `user_id`, cross-installation `repository_id`, inactive repo, missing `UserInstallationAccess`, non-canonical `repository_id` before GitHub calls. |
 | M4 Validate installation lifecycle | `deleted_at is not None`, `suspended_at is not None`, webhook deactivation/revocation, no lifecycle mutation. |
 | M5 Implement handler (+ M6 integration) | Ref/commit resolution (P2), `RepositoryRetrievalContext` split and no DB tx during HTTP (P3), size/serialization gates (P4), `save_if_absent`, duplicate execution, logging redaction, typed success/failure results. |
@@ -441,7 +444,7 @@ Original Day 5 task sequence and prerequisite conflicts:
 
 | # | Original task | Option A scope | Depends on |
 |---|---|---|---|
-| 2 | Validate payload | Add `user_id`, per-request enqueue key, schema/enqueue/docs/negative tests | M1 |
+| 2 | Validate payload (implemented) | Added `user_id` to `RepoSnapshotSyncPayload`, per-request enqueue key contract, schema/enqueue/docs/negative tests | M1 |
 | 3 | Validate repository ownership | `UserInstallationAccess` + `Repository.installation_id` checks | M2 |
 | 4 | Validate installation lifecycle | `deleted_at`/`suspended_at` checks | M3 |
 | 5 | Implement handler | `RepoSnapshotSyncHandler` typed results, size gates, logging | M2–M4, P2–P4 |

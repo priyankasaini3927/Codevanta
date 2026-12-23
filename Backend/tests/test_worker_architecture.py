@@ -301,6 +301,7 @@ claimed = contracts.ClaimedJob(
     job_type="analysis_run",
     payload={
         "repository_id": "22222222-2222-4222-8222-222222222222",
+        "user_id": "44444444-4444-4444-8444-444444444444",
         "commit_sha": "a" * 40,
     },
     attempts=1,
@@ -403,6 +404,7 @@ def _claimed_job() -> ClaimedJob:
         job_type="analysis_run",
         payload={
             "repository_id": "22222222-2222-4222-8222-222222222222",
+            "user_id": "44444444-4444-4444-8444-444444444444",
             "commit_sha": "a" * 40,
         },
         attempts=1,

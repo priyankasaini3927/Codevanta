@@ -60,6 +60,7 @@ WORKER_ID = "worker-01.alpha"
 LEASE_SECONDS = 300
 LEASE_EXPIRY = NOW + timedelta(seconds=LEASE_SECONDS)
 REPO_ID = "22222222-2222-4222-8222-222222222222"
+USER_ID = "55555555-5555-4555-8555-555555555555"
 COMMIT_SHA = "a" * 40
 WINNER_TOKEN = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 SQL_TOKEN = "33333333-3333-4333-8333-333333333333"
@@ -121,8 +122,12 @@ def db(engine) -> Session:
 
 def _payload_for(job_type: str) -> dict[str, str]:
     if job_type == "analysis_run":
-        return {"repository_id": REPO_ID, "commit_sha": COMMIT_SHA}
-    return {"repository_id": REPO_ID}
+        return {
+            "repository_id": REPO_ID,
+            "user_id": USER_ID,
+            "commit_sha": COMMIT_SHA,
+        }
+    return {"repository_id": REPO_ID, "user_id": USER_ID}
 
 
 def _make_job(
@@ -437,7 +442,7 @@ def test_eligible_queued_job_transitions_to_running(db: Session) -> None:
     assert isinstance(claimed, ClaimedJob)
     assert claimed.job_id == job_id
     assert claimed.job_type == "repo_snapshot_sync"
-    assert dict(claimed.payload) == {"repository_id": REPO_ID}
+    assert dict(claimed.payload) == {"repository_id": REPO_ID, "user_id": USER_ID}
     assert claimed.attempts == 2
     assert claimed.max_attempts == 3
     assert claimed.available_at == NOW

@@ -47,6 +47,7 @@ NOW = datetime(2026, 1, 1, 12, 0, 0)
 LEASE_SECONDS = 300
 WORKER_ID = "mysql-worker-01"
 REPO_ID = "22222222-2222-4222-8222-222222222222"
+USER_ID = "55555555-5555-4555-8555-555555555555"
 COMMIT_SHA = "a" * 40
 LEGACY_LOCKED_AT = datetime(2026, 1, 1, 11, 0, 0)
 LEGACY_LOCKED_BY = "legacy-marker-owner"
@@ -118,8 +119,12 @@ def _request(
 
 def _payload_for(job_type: str) -> dict[str, str]:
     if job_type == "analysis_run":
-        return {"repository_id": REPO_ID, "commit_sha": COMMIT_SHA}
-    return {"repository_id": REPO_ID}
+        return {
+            "repository_id": REPO_ID,
+            "user_id": USER_ID,
+            "commit_sha": COMMIT_SHA,
+        }
+    return {"repository_id": REPO_ID, "user_id": USER_ID}
 
 
 def _make_job(

@@ -51,6 +51,7 @@ from app.worker.timeout import (
 NOW = datetime(2026, 1, 1, 12, 0, 0)
 LEASE_EXPIRY = NOW + timedelta(seconds=300)
 REPO_ID = "22222222-2222-4222-8222-222222222222"
+USER_ID = "55555555-5555-4555-8555-555555555555"
 COMMIT_SHA = "a" * 40
 JOB_ID = "11111111-1111-4111-8111-111111111111"
 LEASE_TOKEN = "33333333-3333-4333-8333-333333333333"
@@ -72,7 +73,11 @@ def _claimed_job(**overrides: object) -> ClaimedJob:
     base: dict[str, object] = {
         "job_id": JOB_ID,
         "job_type": "analysis_run",
-        "payload": {"repository_id": REPO_ID, "commit_sha": COMMIT_SHA},
+        "payload": {
+            "repository_id": REPO_ID,
+            "user_id": USER_ID,
+            "commit_sha": COMMIT_SHA,
+        },
         "attempts": 1,
         "max_attempts": 3,
         "lease_token": LEASE_TOKEN,

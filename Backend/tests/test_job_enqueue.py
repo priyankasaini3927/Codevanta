@@ -32,7 +32,10 @@ from sqlalchemy.pool import StaticPool
 
 REPO_ID = "11111111-1111-4111-8111-111111111111"
 OTHER_REPO_ID = "22222222-2222-4222-8222-222222222222"
+USER_ID = "33333333-3333-4333-8333-333333333333"
+OTHER_USER_ID = "44444444-4444-4444-8444-444444444444"
 UPPERCASE_REPO_ID = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+UPPERCASE_USER_ID = "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB"
 COMMIT_SHA = "a" * 40
 
 
@@ -82,15 +85,23 @@ def db(engine) -> Session:
         session.close()
 
 
-def _snapshot_payload(repository_id: str = REPO_ID) -> dict[str, str]:
-    return {"repository_id": repository_id}
+def _snapshot_payload(
+    repository_id: str = REPO_ID,
+    user_id: str = USER_ID,
+) -> dict[str, str]:
+    return {"repository_id": repository_id, "user_id": user_id}
 
 
 def _analysis_payload(
     repository_id: str = REPO_ID,
     commit_sha: str = COMMIT_SHA,
+    user_id: str = USER_ID,
 ) -> dict[str, str]:
-    return {"repository_id": repository_id, "commit_sha": commit_sha}
+    return {
+        "repository_id": repository_id,
+        "user_id": user_id,
+        "commit_sha": commit_sha,
+    }
 
 
 def _count(db: Session) -> int:
@@ -165,7 +176,7 @@ def test_enqueue_repo_snapshot_sync_creates_queued_executable_job(
     assert job.job_kind == JOB_KIND_EXECUTABLE
     assert job.job_type == "repo_snapshot_sync"
     assert job.status == JOB_STATUS_QUEUED
-    assert job.payload == {"repository_id": REPO_ID}
+    assert job.payload == {"repository_id": REPO_ID, "user_id": USER_ID}
     assert job.idempotency_key == "repo-snapshot:repo-1"
     assert job.attempts == 0
     assert job.max_attempts == 3
@@ -211,6 +222,7 @@ def test_enqueue_analysis_run_normalises_commit_sha(db: Session) -> None:
     assert job.status == JOB_STATUS_QUEUED
     assert job.payload == {
         "repository_id": REPO_ID,
+        "user_id": USER_ID,
         "commit_sha": "a" * 40,
     }
     assert job.max_attempts == 5
@@ -276,47 +288,80 @@ def test_only_registered_executable_job_types_are_accepted(
         ("repo_snapshot_sync", 1),
         ("repo_snapshot_sync", {}),
         ("repo_snapshot_sync", {1: "value"}),
-        ("repo_snapshot_sync", {"repository_id": 123}),
-        ("repo_snapshot_sync", {"repository_id": True}),
-        ("repo_snapshot_sync", {"repository_id": "not-a-uuid"}),
+        ("repo_snapshot_sync", {"repository_id": 123, "user_id": USER_ID}),
+        ("repo_snapshot_sync", {"repository_id": True, "user_id": USER_ID}),
+        ("repo_snapshot_sync", {"repository_id": "not-a-uuid", "user_id": USER_ID}),
         (
             "repo_snapshot_sync",
-            {"repository_id": UPPERCASE_REPO_ID},
-        ),
-        (
-            "repo_snapshot_sync",
-            {"repository_id": REPO_ID, "extra": "value"},
+            {"repository_id": UPPERCASE_REPO_ID, "user_id": USER_ID},
         ),
         (
             "repo_snapshot_sync",
-            {"repository_id": REPO_ID, "access_token": "ghp_" + "a" * 36},
-        ),
-        ("analysis_run", {"repository_id": REPO_ID}),
-        ("analysis_run", {"commit_sha": COMMIT_SHA}),
-        (
-            "analysis_run",
-            {"repository_id": REPO_ID, "commit_sha": 123},
+            {"repository_id": REPO_ID},
         ),
         (
+            "repo_snapshot_sync",
+            {"repository_id": REPO_ID, "user_id": UPPERCASE_USER_ID},
+        ),
+        (
+            "repo_snapshot_sync",
+            {"repository_id": REPO_ID, "user_id": "not-a-uuid"},
+        ),
+        (
+            "repo_snapshot_sync",
+            {"repository_id": REPO_ID, "user_id": 123},
+        ),
+        (
+            "repo_snapshot_sync",
+            {"repository_id": REPO_ID, "user_id": True},
+        ),
+        (
+            "repo_snapshot_sync",
+            {"repository_id": REPO_ID, "user_id": "a" * 35},
+        ),
+        (
+            "repo_snapshot_sync",
+            {"repository_id": REPO_ID, "user_id": "a" * 37},
+        ),
+        (
+            "repo_snapshot_sync",
+            {"repository_id": REPO_ID, "user_id": USER_ID, "extra": "value"},
+        ),
+        (
+            "repo_snapshot_sync",
+            {
+                "repository_id": REPO_ID,
+                "user_id": USER_ID,
+                "access_token": "ghp_" + "a" * 36,
+            },
+        ),
+        ("analysis_run", {"repository_id": REPO_ID, "commit_sha": COMMIT_SHA}),
+        ("analysis_run", {"user_id": USER_ID, "commit_sha": COMMIT_SHA}),
+        (
             "analysis_run",
-            {"repository_id": REPO_ID, "commit_sha": "xyz"},
+            {"repository_id": REPO_ID, "user_id": USER_ID, "commit_sha": 123},
         ),
         (
             "analysis_run",
-            {"repository_id": REPO_ID, "commit_sha": "a" * 39},
+            {"repository_id": REPO_ID, "user_id": USER_ID, "commit_sha": "xyz"},
         ),
         (
             "analysis_run",
-            {"repository_id": REPO_ID, "commit_sha": "a" * 65},
+            {"repository_id": REPO_ID, "user_id": USER_ID, "commit_sha": "a" * 39},
         ),
         (
             "analysis_run",
-            {"repository_id": REPO_ID, "commit_sha": "g" * 40},
+            {"repository_id": REPO_ID, "user_id": USER_ID, "commit_sha": "a" * 65},
+        ),
+        (
+            "analysis_run",
+            {"repository_id": REPO_ID, "user_id": USER_ID, "commit_sha": "g" * 40},
         ),
         (
             "analysis_run",
             {
                 "repository_id": REPO_ID,
+                "user_id": USER_ID,
                 "commit_sha": COMMIT_SHA,
                 "extra": "value",
             },
@@ -1271,3 +1316,70 @@ def test_enqueue_does_not_change_marker_jobs(db: Session) -> None:
     assert marker_row.job_kind == JOB_KIND_MARKER
     assert marker_row.status == JOB_STATUS_COMPLETED
     assert _count(db) == 2
+
+
+# --- producer-owned per-request idempotency contract (M2) ---
+
+
+def test_per_request_key_deduplicates_retries_of_one_logical_request(
+    db: Session,
+) -> None:
+    key = f"repo-snapshot:{REPO_ID}:{USER_ID}"
+    assert len(key) <= job_enqueue_service.MAX_IDEMPOTENCY_KEY_LENGTH
+
+    first = enqueue_executable_job(
+        db, "repo_snapshot_sync", _snapshot_payload(), key, 3
+    )
+    db.commit()
+    retry = enqueue_executable_job(
+        db, "repo_snapshot_sync", _snapshot_payload(), key, 3
+    )
+
+    assert retry.id == first.id
+    assert retry.payload == {"repository_id": REPO_ID, "user_id": USER_ID}
+    assert _count(db) == 1
+
+
+def test_new_request_id_creates_distinct_job_for_same_repository(
+    db: Session,
+) -> None:
+    first = enqueue_executable_job(
+        db,
+        "repo_snapshot_sync",
+        _snapshot_payload(),
+        f"repo-snapshot:{REPO_ID}:{USER_ID}",
+        3,
+    )
+    db.commit()
+    second = enqueue_executable_job(
+        db,
+        "repo_snapshot_sync",
+        _snapshot_payload(),
+        f"repo-snapshot:{REPO_ID}:{OTHER_USER_ID}",
+        3,
+    )
+
+    assert first.id != second.id
+    assert first.idempotency_key != second.idempotency_key
+    assert (
+        first.payload
+        == second.payload
+        == {"repository_id": REPO_ID, "user_id": USER_ID}
+    )
+    assert _count(db) == 2
+
+
+def test_per_request_key_rejects_changed_user_id(db: Session) -> None:
+    key = f"repo-snapshot:{REPO_ID}:{USER_ID}"
+    enqueue_executable_job(db, "repo_snapshot_sync", _snapshot_payload(), key, 3)
+    db.commit()
+
+    with pytest.raises(JobIdempotencyConflictError):
+        enqueue_executable_job(
+            db,
+            "repo_snapshot_sync",
+            _snapshot_payload(user_id=OTHER_USER_ID),
+            key,
+            3,
+        )
+    assert _count(db) == 1

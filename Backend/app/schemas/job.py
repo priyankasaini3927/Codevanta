@@ -5,7 +5,8 @@ These models are the single source of truth for the ``payload`` accepted by
 from the existing persistence models:
 
 - ``repo_snapshot_sync`` targets an existing ``repositories`` row through its
-  ``String(36)`` primary key.
+  ``String(36)`` primary key and selects the requesting user identity through
+  ``user_id`` (an identity selector, not an authorization grant).
 - ``analysis_run`` targets a repository at a specific commit, matching the
   ``analysis_runs.repository_id`` / ``analysis_runs.commit_sha`` columns.
 
@@ -23,13 +24,14 @@ from __future__ import annotations
 import re
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 # GitHub commit SHAs are SHA-1 (40 hex characters) today; SHA-256 support uses
 # 64 hex characters and fits the ``String(64)`` model column.
 _COMMIT_SHA_PATTERN = re.compile(r"\A(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 
 _REPOSITORY_ID_LENGTH = 36
+_USER_ID_LENGTH = 36
 
 
 class RepoSnapshotSyncPayload(BaseModel):
@@ -41,16 +43,21 @@ class RepoSnapshotSyncPayload(BaseModel):
         min_length=_REPOSITORY_ID_LENGTH,
         max_length=_REPOSITORY_ID_LENGTH,
     )
+    user_id: str = Field(
+        min_length=_USER_ID_LENGTH,
+        max_length=_USER_ID_LENGTH,
+    )
 
-    @field_validator("repository_id")
+    @field_validator("repository_id", "user_id")
     @classmethod
-    def _validate_repository_id(cls, value: str) -> str:
+    def _validate_canonical_uuid(cls, value: str, info: ValidationInfo) -> str:
+        field_name = info.field_name
         try:
             parsed = UUID(value)
         except (AttributeError, TypeError, ValueError):
-            raise ValueError("repository_id must be a canonical UUID") from None
+            raise ValueError(f"{field_name} must be a canonical UUID") from None
         if str(parsed) != value:
-            raise ValueError("repository_id must be a lowercase canonical UUID")
+            raise ValueError(f"{field_name} must be a lowercase canonical UUID")
         return value
 
 

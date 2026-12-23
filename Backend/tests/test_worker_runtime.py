@@ -40,6 +40,7 @@ from app.worker.shutdown import ShutdownCoordinator
 
 NOW = datetime(2026, 1, 1, 12, 0, 0)
 REPO_ID = "22222222-2222-4222-8222-222222222222"
+USER_ID = "55555555-5555-4555-8555-555555555555"
 COMMIT_SHA = "a" * 40
 JOB_ID = "10000000-0000-4000-8000-000000000001"
 SECOND_JOB_ID = "10000000-0000-4000-8000-000000000002"
@@ -105,7 +106,7 @@ def _seed_job(
     status: str = JOB_STATUS_QUEUED,
     available_at: datetime = NOW - timedelta(seconds=10),
 ) -> None:
-    payload = {"repository_id": REPO_ID}
+    payload = {"repository_id": REPO_ID, "user_id": USER_ID}
     if job_type == "analysis_run":
         payload["commit_sha"] = COMMIT_SHA
     with session_factory() as session, session.begin():

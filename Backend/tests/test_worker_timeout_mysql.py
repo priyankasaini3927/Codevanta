@@ -49,6 +49,7 @@ TIMEOUT_DB_PREFIX = "codevanta_enqueue_test_"
 NOW = datetime(2026, 1, 1, 12, 0, 0)
 LEASE_EXPIRY = NOW + timedelta(seconds=300)
 REPO_ID = "22222222-2222-4222-8222-222222222222"
+USER_ID = "55555555-5555-4555-8555-555555555555"
 COMMIT_SHA = "a" * 40
 JOB_ID = "10000000-0000-4000-8000-000000000001"
 LEASE_TOKEN = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -93,7 +94,11 @@ def _context(*, lease_token: str = LEASE_TOKEN) -> JobExecutionContext:
     claimed = ClaimedJob(
         job_id=JOB_ID,
         job_type="analysis_run",
-        payload={"repository_id": REPO_ID, "commit_sha": COMMIT_SHA},
+        payload={
+            "repository_id": REPO_ID,
+            "user_id": USER_ID,
+            "commit_sha": COMMIT_SHA,
+        },
         attempts=1,
         max_attempts=3,
         lease_token=lease_token,

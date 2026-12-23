@@ -42,6 +42,7 @@ from tests.mysql_test_support import (
 
 REPO_ID = "11111111-1111-4111-8111-111111111111"
 OTHER_REPO_ID = "22222222-2222-4222-8222-222222222222"
+USER_ID = "33333333-3333-4333-8333-333333333333"
 COMMIT_SHA = "a" * 40
 ENQUEUE_DB_PREFIX = "codevanta_enqueue_test_"
 BARRIER_TIMEOUT_SECONDS = 10
@@ -102,8 +103,11 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-def _snapshot_payload(repository_id: str = REPO_ID) -> dict[str, str]:
-    return {"repository_id": repository_id}
+def _snapshot_payload(
+    repository_id: str = REPO_ID,
+    user_id: str = USER_ID,
+) -> dict[str, str]:
+    return {"repository_id": repository_id, "user_id": user_id}
 
 
 def _executable_values(idempotency_key: str, **overrides):
@@ -517,7 +521,7 @@ def test_mysql_job_timestamps_match_utc(mysql_engine) -> None:
         job = enqueue_executable_job(
             session,
             "analysis_run",
-            {"repository_id": REPO_ID, "commit_sha": COMMIT_SHA},
+            {"repository_id": REPO_ID, "user_id": USER_ID, "commit_sha": COMMIT_SHA},
             "analysis-run:mysql-utc-timestamps",
             3,
         )

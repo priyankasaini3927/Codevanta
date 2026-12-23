@@ -180,9 +180,10 @@ def enqueue_executable_job(
     or schedule retries.
 
     ``payload`` must match the registered contract for ``job_type``:
-    ``repo_snapshot_sync`` requires ``repository_id``; ``analysis_run``
-    requires ``repository_id`` and ``commit_sha``. Unknown fields, wrong types,
-    secret material, oversized payloads, and non-JSON values are rejected.
+    ``repo_snapshot_sync`` requires ``repository_id`` and ``user_id``;
+    ``analysis_run`` requires ``repository_id``, ``user_id``, and
+    ``commit_sha``. Unknown fields, wrong types, secret material, oversized
+    payloads, and non-JSON values are rejected.
 
     Returns the newly inserted ``Job`` or the existing job that owns
     ``idempotency_key``. Raises ``JobEnqueueValidationError`` for an invalid

@@ -34,6 +34,7 @@ from app.worker.errors import (
 )
 
 _REPOSITORY_ID = "22222222-2222-4222-8222-222222222222"
+_USER_ID = "44444444-4444-4444-8444-444444444444"
 _COMMIT_SHA = "a" * 40
 _AUDIT_SECRET = "ghp_abcdefghijklmnopqrstuvwxyz123456"
 
@@ -101,7 +102,11 @@ def _claimed_job(**overrides: object) -> ClaimedJob:
     base: dict[str, object] = {
         "job_id": "11111111-1111-4111-8111-111111111111",
         "job_type": "analysis_run",
-        "payload": {"repository_id": _REPOSITORY_ID, "commit_sha": _COMMIT_SHA},
+        "payload": {
+            "repository_id": _REPOSITORY_ID,
+            "user_id": _USER_ID,
+            "commit_sha": _COMMIT_SHA,
+        },
         "attempts": 1,
         "max_attempts": 3,
         "lease_token": "33333333-3333-4333-8333-333333333333",
@@ -115,8 +120,15 @@ def _claimed_job(**overrides: object) -> ClaimedJob:
 @pytest.mark.parametrize(
     ("job_type", "payload"),
     [
-        ("analysis_run", {"repository_id": _REPOSITORY_ID, "commit_sha": _COMMIT_SHA}),
-        ("repo_snapshot_sync", {"repository_id": _REPOSITORY_ID}),
+        (
+            "analysis_run",
+            {
+                "repository_id": _REPOSITORY_ID,
+                "user_id": _USER_ID,
+                "commit_sha": _COMMIT_SHA,
+            },
+        ),
+        ("repo_snapshot_sync", {"repository_id": _REPOSITORY_ID, "user_id": _USER_ID}),
     ],
 )
 def test_claimed_job_accepts_registered_executable_jobs(
@@ -167,8 +179,15 @@ def test_rejects_str_subclass_with_custom_eq_before_registry_lookup() -> None:
 @pytest.mark.parametrize(
     ("job_type", "payload"),
     [
-        ("analysis_run", {"repository_id": _REPOSITORY_ID, "commit_sha": _COMMIT_SHA}),
-        ("repo_snapshot_sync", {"repository_id": _REPOSITORY_ID}),
+        (
+            "analysis_run",
+            {
+                "repository_id": _REPOSITORY_ID,
+                "user_id": _USER_ID,
+                "commit_sha": _COMMIT_SHA,
+            },
+        ),
+        ("repo_snapshot_sync", {"repository_id": _REPOSITORY_ID, "user_id": _USER_ID}),
     ],
 )
 def test_executable_job_type_accepts_exact_builtin_strings(
@@ -190,16 +209,21 @@ def test_repo_snapshot_sync_uses_repo_snapshot_payload_schema() -> None:
 
     job = _claimed_job(
         job_type="repo_snapshot_sync",
-        payload={"repository_id": _REPOSITORY_ID},
+        payload={"repository_id": _REPOSITORY_ID, "user_id": _USER_ID},
     )
 
-    assert set(job.payload) == {"repository_id"}
+    assert set(job.payload) == {"repository_id", "user_id"}
     assert job.payload["repository_id"] == _REPOSITORY_ID
+    assert job.payload["user_id"] == _USER_ID
 
     with pytest.raises(ValueError):
         _claimed_job(
             job_type="repo_snapshot_sync",
-            payload={"repository_id": _REPOSITORY_ID, "commit_sha": _COMMIT_SHA},
+            payload={
+                "repository_id": _REPOSITORY_ID,
+                "user_id": _USER_ID,
+                "commit_sha": _COMMIT_SHA,
+            },
         )
 
 
@@ -207,10 +231,15 @@ def test_analysis_run_uses_analysis_run_payload_schema() -> None:
     assert _PAYLOAD_MODELS["analysis_run"] is AnalysisRunPayload
 
     job = _claimed_job(
-        payload={"repository_id": _REPOSITORY_ID, "commit_sha": "A" * 40}
+        payload={
+            "repository_id": _REPOSITORY_ID,
+            "user_id": _USER_ID,
+            "commit_sha": "A" * 40,
+        }
     )
 
-    assert set(job.payload) == {"repository_id", "commit_sha"}
+    assert set(job.payload) == {"repository_id", "user_id", "commit_sha"}
+    assert job.payload["user_id"] == _USER_ID
     assert job.payload["commit_sha"] == _COMMIT_SHA
 
 
@@ -276,6 +305,7 @@ def test_claimed_job_rejects_timezone_aware_datetimes(field: str) -> None:
 def test_claimed_job_payload_is_defensively_frozen() -> None:
     payload: dict[str, object] = {
         "repository_id": _REPOSITORY_ID,
+        "user_id": _USER_ID,
         "commit_sha": _COMMIT_SHA,
     }
     job = _claimed_job(payload=payload)
@@ -328,6 +358,7 @@ def test_freeze_payload_rejects_non_json_values(value: object) -> None:
 def test_claimed_job_rejects_custom_object_in_payload() -> None:
     payload = {
         "repository_id": _REPOSITORY_ID,
+        "user_id": _USER_ID,
         "commit_sha": _COMMIT_SHA,
         "bad": SelfCopy(),
     }
@@ -365,25 +396,57 @@ def test_freeze_payload_rejects_secret_shaped_keys(key: str) -> None:
 @pytest.mark.parametrize(
     ("job_type", "payload"),
     [
-        ("analysis_run", {"repository_id": _REPOSITORY_ID}),
-        ("analysis_run", {"repository_id": _REPOSITORY_ID, "commit_sha": "xyz"}),
+        ("analysis_run", {"repository_id": _REPOSITORY_ID, "user_id": _USER_ID}),
         (
             "analysis_run",
-            {"repository_id": _REPOSITORY_ID, "commit_sha": _COMMIT_SHA, "extra": "x"},
+            {"repository_id": _REPOSITORY_ID, "user_id": _USER_ID, "commit_sha": "xyz"},
         ),
-        ("repo_snapshot_sync", {"repository_id": "not-a-uuid"}),
+        (
+            "analysis_run",
+            {
+                "repository_id": _REPOSITORY_ID,
+                "user_id": _USER_ID,
+                "commit_sha": _COMMIT_SHA,
+                "extra": "x",
+            },
+        ),
+        (
+            "analysis_run",
+            {"repository_id": _REPOSITORY_ID, "commit_sha": _COMMIT_SHA},
+        ),
+        ("repo_snapshot_sync", {"repository_id": "not-a-uuid", "user_id": _USER_ID}),
+        ("repo_snapshot_sync", {"repository_id": _REPOSITORY_ID}),
+        (
+            "repo_snapshot_sync",
+            {"repository_id": _REPOSITORY_ID, "user_id": "not-a-uuid"},
+        ),
+        (
+            "repo_snapshot_sync",
+            {
+                "repository_id": _REPOSITORY_ID,
+                "user_id": "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",
+            },
+        ),
+        ("repo_snapshot_sync", {"repository_id": _REPOSITORY_ID, "user_id": 123}),
     ],
 )
 def test_claimed_job_revalidates_registered_payload_schema(
-    job_type: str, payload: dict[str, str]
+    job_type: str, payload: dict[str, object]
 ) -> None:
     with pytest.raises(ValueError):
         _claimed_job(job_type=job_type, payload=payload)
 
 
 def test_claimed_job_uses_registered_schema_output() -> None:
-    job = _claimed_job(payload={"repository_id": _REPOSITORY_ID, "commit_sha": "A" * 40})
+    job = _claimed_job(
+        payload={
+            "repository_id": _REPOSITORY_ID,
+            "user_id": _USER_ID,
+            "commit_sha": "A" * 40,
+        }
+    )
 
+    assert job.payload["user_id"] == _USER_ID
     assert job.payload["commit_sha"] == _COMMIT_SHA
 
 
