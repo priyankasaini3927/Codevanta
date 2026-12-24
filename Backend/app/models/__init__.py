@@ -5,6 +5,7 @@ from app.models.user_session import UserSession
 from app.models.github_installation import GitHubInstallation
 from app.models.user_installation_access import UserInstallationAccess
 from app.models.repository import Repository
+from app.models.repository_snapshot import RepositorySnapshot
 from app.models.analysis_run import AnalysisRun
 from app.models.finding import Finding
 from app.models.fix_proposal import FixProposal

@@ -37,7 +37,8 @@ EXPAND = "c1f2a3b4d5e6"  # add job lifecycle foundation fields
 CONTRACT = "d2e3f4a5b6c7"  # drop job_kind temporary default
 ATTEMPT_CHECK = "e5f6a7b8c9d0"  # add job attempt-budget CHECK
 COLLATION = "f6a7b8c9d0e1"  # binary collation for keys/state columns
-HEAD = COLLATION
+SNAPSHOTS = "a7b8c9d0e1f2"  # durable repository snapshots
+HEAD = SNAPSHOTS
 MIGRATION_DB_PREFIX = "codevanta_migration_test_"
 
 
@@ -69,19 +70,22 @@ def test_migration_history_remains_linear() -> None:
     contract = script.get_revision(CONTRACT)
     attempt_check = script.get_revision(ATTEMPT_CHECK)
     collation = script.get_revision(COLLATION)
+    snapshots = script.get_revision(SNAPSHOTS)
     assert all(
         revision is not None
-        for revision in (expand, contract, attempt_check, collation)
+        for revision in (expand, contract, attempt_check, collation, snapshots)
     )
     assert expand.down_revision == PREVIOUS
     assert contract.down_revision == EXPAND
     assert attempt_check.down_revision == CONTRACT
     assert collation.down_revision == ATTEMPT_CHECK
+    assert snapshots.down_revision == COLLATION
     # Single-parent chain: no merge/branch revisions were introduced.
     assert isinstance(expand.down_revision, str)
     assert isinstance(contract.down_revision, str)
     assert isinstance(attempt_check.down_revision, str)
     assert isinstance(collation.down_revision, str)
+    assert isinstance(snapshots.down_revision, str)
 
 
 def test_expand_migration_uses_atomic_default_backfill() -> None:
@@ -155,6 +159,42 @@ def test_binary_collation_ddl_is_generated_for_job_strings() -> None:
             f"ALTER TABLE jobs MODIFY {column} VARCHAR({length}) "
             f"COLLATE utf8mb4_unicode_ci {nullability}"
         ) in downgrade_sql
+
+
+def test_repository_snapshots_migration_ddl_is_generated() -> None:
+    upgrade_sql = _offline_sql("upgrade", f"{COLLATION}:{SNAPSHOTS}")
+
+    assert "CREATE TABLE repository_snapshots" in upgrade_sql
+    assert "id VARCHAR(36) NOT NULL" in upgrade_sql
+    assert "repository_id VARCHAR(36) NOT NULL" in upgrade_sql
+    assert "commit_sha VARCHAR(64) COLLATE utf8mb4_bin NOT NULL" in upgrade_sql
+    assert "snapshot_json JSON NOT NULL" in upgrade_sql
+    assert "created_at DATETIME NOT NULL DEFAULT (now())" in upgrade_sql
+    assert (
+        "CONSTRAINT pk_repository_snapshots PRIMARY KEY (id)" in upgrade_sql
+    )
+    assert (
+        "CONSTRAINT fk_repository_snapshots_repository_id "
+        "FOREIGN KEY(repository_id) REFERENCES repositories (id) ON DELETE RESTRICT"
+        in upgrade_sql
+    )
+    assert (
+        "CONSTRAINT uq_repository_snapshots_identity "
+        "UNIQUE (repository_id, commit_sha)" in upgrade_sql
+    )
+    assert (
+        "CONSTRAINT ck_repository_snapshots_repository_id_length "
+        "CHECK (LENGTH(repository_id) = 36)" in upgrade_sql
+    )
+    assert (
+        "CONSTRAINT ck_repository_snapshots_commit_sha_length "
+        "CHECK (LENGTH(commit_sha) IN (40, 64))" in upgrade_sql
+    )
+    assert "UPDATE alembic_version SET version_num='a7b8c9d0e1f2'" in upgrade_sql
+
+    downgrade_sql = _offline_sql("downgrade", f"{SNAPSHOTS}:{COLLATION}")
+    assert "DROP TABLE repository_snapshots" in downgrade_sql
+    assert "UPDATE alembic_version SET version_num='f6a7b8c9d0e1'" in downgrade_sql
 
 
 def test_downgrade_sql_drops_constraint_then_columns() -> None:

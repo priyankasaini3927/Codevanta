@@ -4,9 +4,11 @@
 
 This document defines the **Option A — single-repository, commit-pinned snapshot
 synchronization** contract for the `repo_snapshot_sync` executable job type.
-It is a **Microtask 1 (M1) documentation and current-contract conformance
-artifact only**. It defines interfaces, boundaries, and tests; it does **not**
-implement any future behavior.
+It originated as a **Microtask 1 (M1) documentation and current-contract
+conformance artifact only**, defining interfaces, boundaries, and tests without
+implementing future behavior. The P4 persistence subset of its §8–§9 decisions
+has since been **authorized and implemented**; M5 handler orchestration and all
+later microtasks remain unimplemented.
 
 Explicitly out of scope:
 
@@ -20,19 +22,25 @@ Explicitly out of scope:
   redesign, recovery redesign, or observability work). `analysis_run` is
   referenced only where its payload schema inherits `RepoSnapshotSyncPayload`.
 
-**Authorization status:** M1 is approved for these two files only. The
-following prerequisites are **pending human authorization** and are not
-implemented or assumed to exist:
+**Authorization status:** M1 was approved for the contract and conformance-test
+files only (historical authorization boundary). P2 (refname validator and
+default-branch HEAD resolution) and P3 (`RepositoryRetrievalContext`
+read-transaction split) are implemented. P4 implementation (durable
+`repository_snapshots` model, linear Alembic migration, and narrow
+`save_if_absent`/`get` store) is now **authorized and implemented**, including
+the intentional MySQL `repository_id` collation exception documented in §8.4.
+M5 and later microtasks remain unimplemented and require their own separate
+authorization.
 
-- **P2** — default-branch HEAD → canonical commit SHA resolver, including a new
-  Git refname validator and mock-HTTP coverage.
-- **P3** — minimal `RepositoryCodeService` read-transaction split
-  (`RepositoryRetrievalContext`) so no DB transaction spans GitHub HTTP.
-- **P4** — durable `repository_snapshots` model, Alembic migration, and narrow
-  `save_if_absent`/`get` store.
+**P4 scope exclusion:** P4 delivers persistence schema, migration, store, and
+narrow size/serialization rules only. P4 **excludes** M5 handler orchestration
+and `HandlerRegistry` integration (`app/worker/registry.py`), as well as any
+`jobs` row writes, GitHub HTTP, or installation-wide
+`RepositoryService.sync_repositories()`.
 
-No model, migration, handler, payload schema change, ref validator, retrieval
-refactor, or handler registration is created by M1.
+M1 itself created no model, migration, handler, payload schema change, ref
+validator, retrieval refactor, or handler registration; the P4 persistence
+implementation is covered by the authorization status above.
 
 ---
 
@@ -170,9 +178,14 @@ release the key.
   2. *Execution dedupe* = atomic claim + canonical UUID `lease_token` fencing
      + `_MVP_CLAIM_LIMIT = 1` (`app/worker/runtime.py:62,118-119,380-474`).
   3. *Artifact uniqueness* (P4) = `UNIQUE(repository_id, commit_sha)` on the
-     durable snapshot table with `save_if_absent` no-op. Repeated requests for
-     the same HEAD write no duplicate artifact; a moved HEAD writes a new
-     immutable row.
+     durable `repository_snapshots` table (surrogate UUID primary key; MySQL
+     `utf8mb4_bin` on `commit_sha`, `repository_id` using the same collation as
+     `repositories.id` for foreign-key compatibility, and mandatory canonical
+     lowercase UUID validation), with an atomic
+     dialect-aware `save_if_absent(snapshot) -> bool` no-op on duplicate.
+     Repeated requests for the same HEAD write no duplicate artifact and never
+     overwrite the existing row; a moved HEAD writes a new immutable row. No
+     check-then-insert, no overwrite, and no `Job` row locking (§8.4–§8.5).
 
 ---
 
@@ -303,10 +316,13 @@ ORM object.
    blob GETs). Zero pooled connections or InnoDB read views are held across
    HTTP.
 3. **Phase 3 — short write transaction** (fresh `context.session_factory()`):
-   enforce size/serialization gates, then
-   `snapshot_store.save_if_absent(snapshot)` in one `with db.begin():` unit;
-   commit/close. Never writes `jobs`, `lease_token`, or `locked_at`/`locked_by`.
-   Lock order if any locking read is used:
+   enforce the `RepositorySnapshotPersistenceLimits` size/serialization gates
+   (§8.3, including canonical JSON UTF-8 byte measurement), then call
+   `snapshot_store.save_if_absent(snapshot) -> bool` (§8.5) in one
+   `with db.begin():` unit; commit/close. Never writes `jobs`, `lease_token`,
+   `locked_at`, or `locked_by`. The P4 store performs an atomic
+   dialect-aware insert-if-absent with no locking reads and never locks a `Job`
+   row. If any locking read is ever added elsewhere, the lock order remains
    `GitHubInstallation → UserInstallationAccess → Repository → Job`
    (`job_enqueue_service.py:32-43`), never locking `Job`.
 4. **Runtime:** claim and lease-fenced terminal persistence remain separate
@@ -315,7 +331,7 @@ ORM object.
 
 ---
 
-## 7. Git branch refname validation (P2 — pending authorization)
+## 7. Git branch refname validation (P2 — implemented)
 
 **Verified:** the project has **no Git refname/branch validator**. The only
 `refs/heads/` occurrence is a webhook test fixture
@@ -359,7 +375,7 @@ malformed ref object → RETRYABLE `repo_snapshot_provider_unavailable`.
 
 ---
 
-## 8. Snapshot serialization and size contract (P4 — pending authorization)
+## 8. Snapshot serialization, persistence, and size contract (P4 — approved and implemented)
 
 ### 8.1 Verified existing limits (do not change)
 
@@ -387,21 +403,29 @@ strings (`app/models/job.py:114-117`; `migrations/versions/fb53ea268b0f...:27`;
   JSON column. **Never** `snapshot.model_dump_json()` (a `str` would
   double-encode and fail strict revalidation).
 - **Canonical byte measure:** `json.dumps(data, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")`
-  (`job_enqueue_service.py:354-369`).
-- **Read:** `RepositoryCodeSnapshot.model_validate(row.snapshot_json)`;
+  (`job_enqueue_service.py:354-369`). This canonical UTF-8 byte length — not
+  `model_dump_json()` length — is the serialized-size gate (§8.3).
+- **Read:** `get(repository_id, commit_sha)` returns
+  `RepositoryCodeSnapshot | None` and strictly validates any stored payload with
+  `RepositoryCodeSnapshot.model_validate(row.snapshot_json)`;
   `RepositoryCodeSnapshot` and nested models use `ConfigDict(extra="forbid", strict=True)`
-  (`app/schemas/repository_code.py:42-109`).
+  (`app/schemas/repository_code.py:42-109`). Corrupt stored JSON fails safely
+  (§8.5, §9) and is never silently repaired.
 
-### 8.3 Proposed Day 5 persistence limits (narrowed per-handler config only)
+### 8.3 Approved Day 5 persistence limits (`RepositorySnapshotPersistenceLimits`)
 
-| Limit | Proposed value | Justification |
+A dedicated `RepositorySnapshotPersistenceLimits` configuration holds these
+narrowed per-handler values; `AnalysisLimits` and `RepositoryFileFilterConfig`
+defaults are not changed.
+
+| Limit | Approved value | Justification |
 |---|---|---|
 | `max_files` | **250** | `AnalysisLimits.max_files`; default 500 is too high. |
 | `max_file_bytes` | **524,288** (512 KiB) | `min(RepositoryFileFilterConfig.max_file_bytes, AnalysisLimits.max_source_bytes)`; implies `len(source_content) <= 1_000_000` chars. |
 | per-file `count_source_lines` | **≤ 50,000** | `count_source_lines = LF + CR - CRLF + 1` (`core/python_source_parser.py:304-312`); 512 KiB of newlines could exceed 50,000 lines. |
 | `max_total_source_bytes` | **8,388,608** (8 MiB) | Below 64 MiB filter cap and typical MySQL default `max_allowed_packet` (64 MiB), leaving headroom for escaping/metadata. |
 | `max_serialized_snapshot_bytes` | **16,777,216** (16 MiB) | Canonical JSON UTF-8 bytes of the full `model_dump(mode="json")` dict including `skipped_files` and metadata; ~4x headroom under default MySQL packet; SQLite stores JSON as TEXT. |
-| `max_skipped_files` | **1,000** individual entries + **1 aggregate sentinel** | `skipped_files` otherwise grows with up to 100,000 tree entries × ≤4096-char paths (`repository_code_service.py:258-320`). |
+| `max_skipped_files` | **1,000** individual entries; **reject on overflow** | `skipped_files` otherwise grows with up to 100,000 tree entries × ≤4096-char paths (`repository_code_service.py:258-320`). No aggregate sentinel (see below). |
 
 **UTF-8 / JSON overhead accounting:** `_fetch_source` enforces
 `size == len(decoded) == payload["size"]`, UTF-8 decoding, and C0/C1 control
@@ -418,15 +442,18 @@ checked before the Phase 3 write; serialized size is measured on the canonical
 dict, not `model_dump_json()`.
 
 **Exact `skipped_files` overflow behavior (handler persistence phase only;
-existing `retrieve_repository_code` callers unchanged):** when the 1,001st
-skip would be appended, stop appending individual
-`SkippedRepositoryFile` entries and append exactly one deterministic sentinel
-`SkippedRepositoryFile(file_path="<skipped_files_aggregated>", reason="skipped_file_limit_exceeded")`
-(valid non-empty `file_path` per `app/schemas/repository_code.py:78`; no
-repository path, ref, token, or source leakage). If the resulting canonical
-serialized snapshot exceeds 16 MiB, reject with TERMINAL
-`repo_snapshot_too_large` (retry cannot shrink source). No global change to
-`RepositoryFileFilterConfig` defaults. No persistence code exists in M1.
+existing `retrieve_repository_code` callers unchanged):** if there are more
+than **1,000** `SkippedRepositoryFile` entries (i.e. a 1,001st skip), reject the
+snapshot with TERMINAL `repo_snapshot_too_large` (retry cannot shrink source).
+There is **no aggregate sentinel** entry, no truncation of `skipped_files`, and
+**no change to `selected_file_count`** (it remains
+`len(selected)` at `repository_code_service.py:449`), so Day 6 accounting
+(`analysis_input_service.py:58-98`, especially
+`selected_file_count == len(files) + len(skipped_files)` at `:66`) and
+`compute_input_digest` (`:210-240`) remain unchanged. If the canonical
+serialized snapshot exceeds 16 MiB, also reject with TERMINAL
+`repo_snapshot_too_large`. No global change to `RepositoryFileFilterConfig`
+defaults. No persistence code exists in M1.
 
 **Sensitive data:** no source content, `snapshot_json`, ref names, GitHub URLs,
 tokens, payload values (`user_id`, `repository_id`), or provider exception text
@@ -434,13 +461,149 @@ in logs, `JobExecutionResult`, or any Day 5 API response; only fixed safe error
 codes and `type(exc).__name__` (`app/worker/errors.py:88-105`,
 `app/worker/logging.py:7-12,31-45`, `app/services/github_webhook_service.py:100-109`).
 
+### 8.4 `RepositorySnapshot` model and linear migration
+
+The durable `repository_snapshots` table uses a **surrogate UUID primary key**,
+not a composite primary key:
+
+- `id: Mapped[str]` — `String(36)`, primary key, canonical lowercase `str(uuid4())`.
+- `repository_id: Mapped[str]` — `String(36)`, `nullable=False`, on MySQL with
+  **the same collation as `repositories.id`**, not `utf8mb4_bin`
+  (`ForeignKey("repositories.id", ondelete="RESTRICT")`). MySQL requires
+  compatible (identical) collations on referencing and referenced string
+  columns for a foreign key; declaring `utf8mb4_bin` against the existing
+  `repositories.id` collation (`utf8mb4_0900_ai_ci` on MySQL 8.0,
+  `utf8mb4_unicode_ci` on older servers) fails with MySQL error 3780. This is
+  an **intentional exception** to the earlier requirement for `utf8mb4_bin` on
+  both identity columns: `commit_sha` keeps `utf8mb4_bin`, while
+  `repository_id` matches the parent. **Canonical lowercase UUID validation
+  remains mandatory** (`validate_repository_id` in
+  `app/schemas/repository_code.py:22-32`), and **existing `repositories` and
+  dependent tables must not be altered** to force a binary collation. The
+  database-level consequence is that repository ID comparison in
+  `repository_snapshots` (including the `UNIQUE(repository_id, commit_sha)`
+  index) **follows the parent column's collation**; exactness for valid
+  identity values is guaranteed by canonical lowercase UUID validation and by
+  the binary `commit_sha` column. **Live vs. offline MySQL:** on live MySQL, the
+  migration introspects `repositories.id` and emits its collation explicitly
+  for `repository_id`; in offline SQL generation and in the ORM model,
+  `repository_id` declares no collation and inherits the database default,
+  matching the existing `Repository` model (`app/models/repository.py:27-30`).
+  The repository foreign key **must not cascade-delete** historical snapshots:
+  neither the model nor the migration may use `ON DELETE CASCADE`, so removing
+  a `Repository` row can never erase immutable commit-pinned snapshot
+  artifacts. The linear migration (below) must emit the matching non-cascading
+  foreign key.
+- `commit_sha: Mapped[str]` — `String(64)` with MySQL `utf8mb4_bin` binary
+  collation, `nullable=False`.
+- `snapshot_json: Mapped[dict]` — `sa.JSON()`, `nullable=False`; stores the
+  native JSON dictionary from `model_dump(mode="json")` (§8.2), never an encoded
+  JSON string.
+- `created_at: Mapped[DateTime]` — `DateTime`, `server_default=func.now()`,
+  `nullable=False`; persisted as naive UTC under the shared MySQL UTC-session
+  contract (`app/database/connection.py:15-51`, `app/models/job.py:207-209`).
+- `UniqueConstraint("repository_id", "commit_sha", name="uq_repository_snapshots_identity")`
+  is the snapshot identity contract (§4.3, §8.5). On MySQL, `commit_sha`
+  retains `utf8mb4_bin` so SHA comparisons are case-sensitive, while
+  `repository_id` follows `repositories.id`'s collation per the intentional FK
+  exception above; canonical lowercase UUID validation keeps repository
+  identity exact for every valid ID.
+
+A **single linear Alembic migration** from head `f6a7b8c9d0e1`
+(`down_revision = "f6a7b8c9d0e1"`) creates the table with `utf8mb4_bin` on
+`commit_sha`, `repository_id` inheriting the database default in offline SQL
+and using the parent's introspected collation on live MySQL, and **portable
+length checks** (e.g.
+`LENGTH(repository_id) = 36`, `LENGTH(commit_sha) IN (40, 64)` in
+`CheckConstraint`s that work on both MySQL and SQLite; SQLite has no
+`CHAR_LENGTH`). The model must be imported in
+`Backend/app/models/__init__.py` so `Backend/migrations/env.py:3,16` sees it in
+`Base.metadata`. `Backend/tests/test_job_lifecycle_migrations.py:35-40,64-79`
+must update `HEAD` and the linear-chain assertions; offline DDL checks and
+opt-in `CODEVANTA_TEST_MYSQL_URL` scratch-DB tests cover binary `commit_sha`
+uniqueness, parent-compatible `repository_id` collation, portable length
+checks, strict JSON round-trip, size limits, and UTC timestamps (§10). No
+`jobs` columns are added or altered by this migration, and no existing
+`repositories` or dependent table is altered.
+
+### 8.5 Store contract and transaction/error semantics
+
+The narrow P4 store exposes exactly two operations:
+
+- `save_if_absent(snapshot: RepositoryCodeSnapshot) -> bool`: returns `True` if a
+  new row was inserted, `False` if `(repository_id, commit_sha)` was already
+  present. Implementations use an **atomic dialect-aware insert-if-absent**
+  (MySQL `INSERT ... ON DUPLICATE KEY UPDATE` no-op on the unique identity key;
+  SQLite/other `INSERT ... ON CONFLICT DO NOTHING`), with **no check-then-insert**,
+  **no overwrite** of an existing `snapshot_json` or `created_at`, and **no
+  `Job` row locking**. Because SQLAlchemy enables `CLIENT.FOUND_ROWS` on
+  PyMySQL (so a no-op duplicate also reports `rowcount == 1`), MySQL
+  duplicate detection uses a **current/locking read** (`SELECT ... FOR UPDATE`)
+  of the winning surrogate `id` after the atomic insert; an ordinary consistent
+  `SELECT` is unsafe under InnoDB `REPEATABLE READ` when the transaction read
+  before a competing insert. A duplicate is a clean no-op, not an error or
+  retry.
+- `get(repository_id: str, commit_sha: str) -> RepositoryCodeSnapshot | None`:
+  returns `None` when absent; otherwise strictly validates the stored payload
+  with `RepositoryCodeSnapshot.model_validate(row.snapshot_json)` (§8.2).
+
+Phase 3 calls `save_if_absent` in one short `with db.begin():` unit only after
+all `RepositorySnapshotPersistenceLimits` gates have passed; any failure rolls
+back that unit alone and the session is closed. Error classification (§9):
+
+- MySQL packet-too-large **error 1153** (`ER_NET_PACKET_TOO_LARGE`) maps to
+  TERMINAL `repo_snapshot_too_large`; it is never retried.
+- Recoverable database availability failures (`OperationalError`,
+  `InterfaceError`, `SQLAlchemyTimeoutError`, `app/worker/runtime.py:63-67`,
+  excluding error 1153) map to RETRYABLE `repo_snapshot_store_unavailable`.
+- **Non-duplicate integrity/constraint failures** (FK, CHECK, or unexpected
+  unique violations, e.g. `IntegrityError`) and **corrupt stored JSON** (JSON
+  decode failure or strict Pydantic `ValidationError` in `get`) are never
+  silently repaired, overwritten, or deleted, and must **not** be translated to
+  a new error code or into `RetryableJobError`. Neither exception class is in
+  `_RECOVERABLE_DB_ERRORS` (`app/worker/runtime.py:63-67`), so they propagate
+  out of the Phase 3 store call into `WorkerRuntime._process_job`'s
+  `except Exception` branch (`app/worker/runtime.py:329-337`), which persists
+  the **existing safe TERMINAL outcome**: `error_code = "handler_error"`,
+  `error_message = "Job execution failed."`
+  (`_UNHANDLED_ERROR_CODE` / `_UNHANDLED_ERROR_MESSAGE`, `runtime.py:58-59`;
+  `fail_executable_job` writes `jobs.last_error` and `jobs.error_code` at
+  `app/worker/failure_service.py:89-90`). `_persist_failure` runs in a separate
+  short session (`runtime.py:419-458`), after the Phase 3 `with db.begin():`
+  unit has rolled back. No raw database error text, exception message, or
+  stored `snapshot_json`/source content is written to `jobs.last_error`,
+  `JobExecutionResult`, or worker events: worker logging enforces the
+  `ALLOWED_EVENT_FIELDS` allowlist and discards exception details in
+  `WorkerJsonFormatter._fallback_json`
+  (`app/worker/logging.py:31-42,190-221,310-327`), and P4 code must never log
+  `str(exc)`, SQL errors, or snapshot payloads.
+
+### 8.6 P4 scope exclusion
+
+P4 delivers only the model, linear migration, narrow `save_if_absent`/`get`
+store, `RepositorySnapshotPersistenceLimits`, serialization/size helpers, and
+P4 migration/MySQL tests. It **excludes** M5 handler orchestration and
+`HandlerRegistry` integration, plus any GitHub HTTP calls, M3/M4/P2/P3
+implementation edits, producer `request_id` generation, `jobs` row writes,
+installation-wide `RepositoryService.sync_repositories()`, and changes to
+`AnalysisLimits` or `RepositoryFileFilterConfig` defaults (§1).
+
 ---
 
-## 9. Failure taxonomy and runtime-owned outcomes (proposed)
+## 9. Failure taxonomy and runtime-owned outcomes (mixed approval status)
 
 Handlers should return typed `JobExecutionResult` values (`contracts.py:283-312`)
 using fixed safe codes/messages that satisfy `validate_error_code` /
 `validate_error_message` (`worker/errors.py:88-105`):
+
+**Approval status within this section:** only the **P4-specific error mappings**
+are approved architecture — the skipped-file and MySQL error-1153 clauses of
+`repo_snapshot_too_large`, the error-1153 exclusion in
+`repo_snapshot_store_unavailable`, and the safe terminal `handler_error` outcome
+for non-duplicate integrity/constraint failures and corrupt stored JSON (§8.5).
+The pre-existing **M3/M4/provider taxonomy rows** and the runtime-owned outcome
+list retain their previously documented **proposed** status. This section does
+not carry a single uniform approval status.
 
 | Class | Safe error code | Cause |
 |---|---|---|
@@ -448,14 +611,18 @@ using fixed safe codes/messages that satisfy `validate_error_code` /
 | TERMINAL | `repo_snapshot_access_denied` | **M4 only:** installation lifecycle denied (`GitHubInstallation.deleted_at IS NOT NULL` or `suspended_at IS NOT NULL`). Same safe message/code as M3 ownership denial (no lifecycle-state leak). |
 | TERMINAL | `repo_snapshot_owner_unavailable` | Ambiguous/invalid persisted ownership rows. |
 | TERMINAL | `repo_snapshot_ref_unavailable` | `default_branch is None`, invalid refname, 404/410 on ref endpoint. |
-| TERMINAL | `repo_snapshot_too_large` | Snapshot exceeds per-file, total, line, or serialized limits. |
+| TERMINAL | `repo_snapshot_too_large` | Snapshot exceeds per-file, total, line, skipped-file, or canonical serialized limits (`RepositorySnapshotPersistenceLimits`, §8.3), or MySQL packet-too-large **error 1153** (`ER_NET_PACKET_TOO_LARGE`, §8.5). |
 | RETRYABLE | `repo_snapshot_provider_unavailable` | `GitHubAppProviderError`, 409/422/429/5xx, transport/timeout, malformed provider JSON. |
-| RETRYABLE | `repo_snapshot_store_unavailable` | Recoverable DB errors: `OperationalError`, `InterfaceError`, `SQLAlchemyTimeoutError` (`runtime.py:63-67`). |
+| RETRYABLE | `repo_snapshot_store_unavailable` | Recoverable DB availability errors (excluding error 1153): `OperationalError`, `InterfaceError`, `SQLAlchemyTimeoutError` (`runtime.py:63-67`). |
 
 Runtime-owned codes: `execution_timeout` (`timeout.py:40-41`), `handler_error`
 (`runtime.py:58-59`), `job.lease_lost`, `handler_unavailable`,
-`persistence_unavailable`. `RETRYABLE` follows `failure_service.py` retry/exhaustion
-policy; `TERMINAL` exhausts unconditionally. Handlers never write `jobs` fields.
+`persistence_unavailable`. Non-duplicate integrity/constraint failures and
+corrupt stored JSON propagate to the runtime's `except Exception` branch and
+fail as runtime-owned TERMINAL `handler_error` without silent repair,
+overwrite, or deletion (§8.5). `RETRYABLE` follows `failure_service.py`
+retry/exhaustion policy; `TERMINAL` exhausts unconditionally. Handlers never
+write `jobs` fields.
 
 ---
 
@@ -473,10 +640,10 @@ Test ownership after M1/M2:
 | M2 Validate payload (implemented) | `user_id` canonical UUID validation, `repo-snapshot:<repository_id>:<request_id>` retry/new-request behavior, `JobIdempotencyConflictError` on changed `user_id` under the same request key, secret-material checks, `AnalysisRunPayload` inheritance, compatibility negatives. |
 | M3 Validate repository ownership/eligibility | DB-only, execution-time check: repo exists, `Repository.is_active = TRUE`, and payload `user_id` has `UserInstallationAccess` for the repo's current installation; missing/inactive repo, missing user, missing access, cross-installation repo, and enqueue-to-exec ownership change fail closed as terminal `repo_snapshot_access_denied` with no GitHub HTTP and no existence leak. Multiple users per installation allowed; never infer owner. |
 | M4 Validate installation lifecycle | DB-only, execution-time check: `GitHubInstallation.deleted_at IS NULL` and `suspended_at IS NULL`; deleted/suspended installation fails closed as terminal `repo_snapshot_access_denied` with no lifecycle mutation and no GitHub HTTP. |
-| M5 Implement handler (+ M6 integration) | Ref/commit resolution (P2), `RepositoryRetrievalContext` split and no DB tx during HTTP (P3), size/serialization gates (P4), `save_if_absent`, duplicate execution, logging redaction, typed success/failure results. |
+| M5 Implement handler (+ M6 integration) | Ref/commit resolution (P2), `RepositoryRetrievalContext` split and no DB tx during HTTP (P3), `RepositorySnapshotPersistenceLimits` size/serialization gates and `save_if_absent`/`get` (P4 store only; P4 excludes M5 orchestration and registry integration), duplicate execution, logging redaction, typed success/failure results. |
 | M9 Add success tests | Successful end-to-end sync, persisted strict `RepositoryCodeSnapshot`, idempotent repeat (no duplicate artifact), new-commit snapshot. |
 | M10 Add failure tests | Full failure taxonomy (terminal vs retryable, `handler_error`, `execution_timeout`, `job.lease_lost`), inaccessible/deleted repositories, exhaustion. |
-| M11 Add MySQL integration tests | Opt-in `CODEVANTA_TEST_MYSQL_URL`: binary collation uniqueness for enqueue and snapshot keys, JSON round-trip, size limits, UTC timestamps. |
+| M11 Add MySQL integration tests | Opt-in `CODEVANTA_TEST_MYSQL_URL`: binary collation uniqueness for enqueue keys, binary `commit_sha` and parent-compatible `repository_id` collation for snapshot `(repository_id, commit_sha)`, surrogate-UUID PK and portable length checks, linear migration from `f6a7b8c9d0e1`, strict JSON dictionary round-trip, `RepositorySnapshotPersistenceLimits` size limits (including 1,000 skipped-file rejection and terminal error-1153 classification), UTC timestamps, and transaction-isolation duplicate-save behavior. |
 
 Original Day 5 task sequence and prerequisite conflicts:
 
