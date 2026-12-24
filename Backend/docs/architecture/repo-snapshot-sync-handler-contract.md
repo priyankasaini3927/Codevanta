@@ -7,8 +7,9 @@ synchronization** contract for the `repo_snapshot_sync` executable job type.
 It originated as a **Microtask 1 (M1) documentation and current-contract
 conformance artifact only**, defining interfaces, boundaries, and tests without
 implementing future behavior. The P4 persistence subset of its §8–§9 decisions
-has since been **authorized and implemented**; M5 handler orchestration and all
-later microtasks remain unimplemented.
+has since been **authorized and implemented**; M5 handler orchestration has
+since been **authorized and implemented** as well, while all later microtasks
+remain unimplemented.
 
 Explicitly out of scope:
 
@@ -29,8 +30,8 @@ read-transaction split) are implemented. P4 implementation (durable
 `repository_snapshots` model, linear Alembic migration, and narrow
 `save_if_absent`/`get` store) is now **authorized and implemented**, including
 the intentional MySQL `repository_id` collation exception documented in §8.4.
-M5 and later microtasks remain unimplemented and require their own separate
-authorization.
+M5 is now implemented; later microtasks remain unimplemented and require their
+own separate authorization.
 
 **P4 scope exclusion:** P4 delivers persistence schema, migration, store, and
 narrow size/serialization rules only. P4 **excludes** M5 handler orchestration
@@ -318,11 +319,13 @@ ORM object.
 3. **Phase 3 — short write transaction** (fresh `context.session_factory()`):
    enforce the `RepositorySnapshotPersistenceLimits` size/serialization gates
    (§8.3, including canonical JSON UTF-8 byte measurement), then call
-   `snapshot_store.save_if_absent(snapshot) -> bool` (§8.5) in one
+   `save_if_absent(db, snapshot, *, limits=None) -> bool` (§8.5) in one
    `with db.begin():` unit; commit/close. Never writes `jobs`, `lease_token`,
    `locked_at`, or `locked_by`. The P4 store performs an atomic
-   dialect-aware insert-if-absent with no locking reads and never locks a `Job`
-   row. If any locking read is ever added elsewhere, the lock order remains
+   dialect-aware insert-if-absent and never locks a `Job` row; on MySQL it uses
+   a post-insert current/locking read (`SELECT ... FOR UPDATE`) of
+   `repository_snapshots.id` for duplicate detection (§8.5). If any other
+   locking read is ever added elsewhere, the lock order remains
    `GitHubInstallation → UserInstallationAccess → Repository → Job`
    (`job_enqueue_service.py:32-43`), never locking `Job`.
 4. **Runtime:** claim and lease-fenced terminal persistence remain separate
@@ -340,8 +343,8 @@ ORM object.
 only checks `isinstance(str)` and `len <= 255`
 (`app/core/repository_metadata.py:95,109-110,124`).
 
-**Specification (not implemented):** add a pure function
-`validate_git_branch_name(value: object) -> str` in the style of
+**Implemented specification:** `validate_git_branch_name(value: object) -> str`
+in the style of
 `app/core/repository_metadata.py:12,83-126`, raising a safe typed error
 mapped to TERMINAL `repo_snapshot_ref_unavailable`. Requirements for a short
 branch name under `refs/heads/`:
@@ -530,9 +533,10 @@ checks, strict JSON round-trip, size limits, and UTC timestamps (§10). No
 
 The narrow P4 store exposes exactly two operations:
 
-- `save_if_absent(snapshot: RepositoryCodeSnapshot) -> bool`: returns `True` if a
-  new row was inserted, `False` if `(repository_id, commit_sha)` was already
-  present. Implementations use an **atomic dialect-aware insert-if-absent**
+- `save_if_absent(db: Session, snapshot: RepositoryCodeSnapshot, *, limits: RepositorySnapshotPersistenceLimits | None = None) -> bool`:
+  the caller owns the short transaction (Phase 3 `with db.begin():` unit); returns
+  `True` if a new row was inserted, `False` if `(repository_id, commit_sha)` was
+  already present. Implementations use an **atomic dialect-aware insert-if-absent**
   (MySQL `INSERT ... ON DUPLICATE KEY UPDATE` no-op on the unique identity key;
   SQLite/other `INSERT ... ON CONFLICT DO NOTHING`), with **no check-then-insert**,
   **no overwrite** of an existing `snapshot_json` or `created_at`, and **no
@@ -543,7 +547,7 @@ The narrow P4 store exposes exactly two operations:
   `SELECT` is unsafe under InnoDB `REPEATABLE READ` when the transaction read
   before a competing insert. A duplicate is a clean no-op, not an error or
   retry.
-- `get(repository_id: str, commit_sha: str) -> RepositoryCodeSnapshot | None`:
+- `get(db: Session, repository_id: str, commit_sha: str) -> RepositoryCodeSnapshot | None`:
   returns `None` when absent; otherwise strictly validates the stored payload
   with `RepositoryCodeSnapshot.model_validate(row.snapshot_json)` (§8.2).
 
@@ -609,16 +613,17 @@ not carry a single uniform approval status.
 |---|---|---|
 | TERMINAL | `repo_snapshot_access_denied` | **M3 only:** missing repository, inactive repository (`is_active` is not `TRUE`), missing user, or missing `UserInstallationAccess` for the repository's current installation. Same safe message/code for all these cases (no existence leak). |
 | TERMINAL | `repo_snapshot_access_denied` | **M4 only:** installation lifecycle denied (`GitHubInstallation.deleted_at IS NOT NULL` or `suspended_at IS NOT NULL`). Same safe message/code as M3 ownership denial (no lifecycle-state leak). |
-| TERMINAL | `repo_snapshot_owner_unavailable` | Ambiguous/invalid persisted ownership rows. |
-| TERMINAL | `repo_snapshot_ref_unavailable` | `default_branch is None`, invalid refname, 404/410 on ref endpoint. |
+| TERMINAL | `repo_snapshot_ref_unavailable` | `default_branch is None`, invalid refname, 404/410 on ref endpoint, or 404/410 on resolved commit/tree retrieval. |
 | TERMINAL | `repo_snapshot_too_large` | Snapshot exceeds per-file, total, line, skipped-file, or canonical serialized limits (`RepositorySnapshotPersistenceLimits`, §8.3), or MySQL packet-too-large **error 1153** (`ER_NET_PACKET_TOO_LARGE`, §8.5). |
 | RETRYABLE | `repo_snapshot_provider_unavailable` | `GitHubAppProviderError`, 409/422/429/5xx, transport/timeout, malformed provider JSON. |
 | RETRYABLE | `repo_snapshot_store_unavailable` | Recoverable DB availability errors (excluding error 1153): `OperationalError`, `InterfaceError`, `SQLAlchemyTimeoutError` (`runtime.py:63-67`). |
 
 Runtime-owned codes: `execution_timeout` (`timeout.py:40-41`), `handler_error`
 (`runtime.py:58-59`), `job.lease_lost`, `handler_unavailable`,
-`persistence_unavailable`. Non-duplicate integrity/constraint failures and
-corrupt stored JSON propagate to the runtime's `except Exception` branch and
+`persistence_unavailable`. `GitHubAppConfigurationError` is not a provider
+outage; it propagates to the runtime's `except Exception` branch as TERMINAL
+`handler_error`. Non-duplicate integrity/constraint failures and
+corrupt stored JSON likewise propagate to the runtime's `except Exception` branch and
 fail as runtime-owned TERMINAL `handler_error` without silent repair,
 overwrite, or deletion (§8.5). `RETRYABLE` follows `failure_service.py`
 retry/exhaustion policy; `TERMINAL` exhausts unconditionally. Handlers never
@@ -640,7 +645,7 @@ Test ownership after M1/M2:
 | M2 Validate payload (implemented) | `user_id` canonical UUID validation, `repo-snapshot:<repository_id>:<request_id>` retry/new-request behavior, `JobIdempotencyConflictError` on changed `user_id` under the same request key, secret-material checks, `AnalysisRunPayload` inheritance, compatibility negatives. |
 | M3 Validate repository ownership/eligibility | DB-only, execution-time check: repo exists, `Repository.is_active = TRUE`, and payload `user_id` has `UserInstallationAccess` for the repo's current installation; missing/inactive repo, missing user, missing access, cross-installation repo, and enqueue-to-exec ownership change fail closed as terminal `repo_snapshot_access_denied` with no GitHub HTTP and no existence leak. Multiple users per installation allowed; never infer owner. |
 | M4 Validate installation lifecycle | DB-only, execution-time check: `GitHubInstallation.deleted_at IS NULL` and `suspended_at IS NULL`; deleted/suspended installation fails closed as terminal `repo_snapshot_access_denied` with no lifecycle mutation and no GitHub HTTP. |
-| M5 Implement handler (+ M6 integration) | Ref/commit resolution (P2), `RepositoryRetrievalContext` split and no DB tx during HTTP (P3), `RepositorySnapshotPersistenceLimits` size/serialization gates and `save_if_absent`/`get` (P4 store only; P4 excludes M5 orchestration and registry integration), duplicate execution, logging redaction, typed success/failure results. |
+| M5 Implement handler (+ M6 integration) — implemented | Ref/commit resolution (P2), `RepositoryRetrievalContext` split and no DB tx during HTTP (P3), `RepositorySnapshotPersistenceLimits` size/serialization gates and `save_if_absent`/`get` (P4 store only; P4 excludes M5 orchestration and registry integration), duplicate execution, logging redaction, typed success/failure results. M5 consumes the P3 DB-free retrieval path directly; M6 is not a prerequisite under approved Option A. |
 | M9 Add success tests | Successful end-to-end sync, persisted strict `RepositoryCodeSnapshot`, idempotent repeat (no duplicate artifact), new-commit snapshot. |
 | M10 Add failure tests | Full failure taxonomy (terminal vs retryable, `handler_error`, `execution_timeout`, `job.lease_lost`), inaccessible/deleted repositories, exhaustion. |
 | M11 Add MySQL integration tests | Opt-in `CODEVANTA_TEST_MYSQL_URL`: binary collation uniqueness for enqueue keys, binary `commit_sha` and parent-compatible `repository_id` collation for snapshot `(repository_id, commit_sha)`, surrogate-UUID PK and portable length checks, linear migration from `f6a7b8c9d0e1`, strict JSON dictionary round-trip, `RepositorySnapshotPersistenceLimits` size limits (including 1,000 skipped-file rejection and terminal error-1153 classification), UTC timestamps, and transaction-isolation duplicate-save behavior. |
@@ -653,7 +658,7 @@ Original Day 5 task sequence and prerequisite conflicts:
 | 3 | Validate repository ownership/eligibility | Repo exists + `is_active = TRUE` + matching `UserInstallationAccess` for repo's current installation; DB-only current-state check; terminal `repo_snapshot_access_denied` (no existence leak); no GitHub HTTP; no lifecycle validation | M2 |
 | 4 | Validate installation lifecycle | `deleted_at IS NULL` and `suspended_at IS NULL` for the associated installation; DB-only current-state check; terminal `repo_snapshot_access_denied`; no lifecycle mutation; no GitHub HTTP | M3 |
 | 5 | Implement handler | `RepoSnapshotSyncHandler` typed results, size gates, logging (after M3/M4 boundaries) | M2–M4, P2–P4 |
-| 6 | Integrate existing repository sync service | Integrate `RepositoryCodeService` DB-free single-repository path; **not** `RepositoryService.sync_repositories` | M3, M4, P2, P3 |
+| 6 | Integrate existing repository sync service | Integrate `RepositoryCodeService` DB-free single-repository path; **not** `RepositoryService.sync_repositories` (consumed directly by M5; not a prerequisite) | M3, M4, P2, P3 |
 | 7 | Handle inaccessible repositories | Terminal classification, no source leakage (ownership/eligibility denial paths) | M3, M6 |
 | 8 | Handle deleted repositories | Terminal classification, no lifecycle mutation (installation lifecycle denial paths) | M4, M6 |
 | 9 | Add success tests | Persisted strict snapshot, idempotent repeat, moved HEAD | M5, M6, P4 |
@@ -665,5 +670,5 @@ Original Day 5 task sequence and prerequisite conflicts:
 and P4 (snapshot schema/migration/store) have no corresponding original task.
 They are independent of each other and must all precede M5/M6/M9, explicitly
 reordering or augmenting the original sequence **only with human
-authorization**. M5 and M6 are also coupled: under Option A, M5 cannot produce
-a snapshot without the retrieval path delivered in M6.
+authorization**. Under approved Option A, M5 directly consumes the P3 DB-free
+retrieval path, so M6 is not a prerequisite.
