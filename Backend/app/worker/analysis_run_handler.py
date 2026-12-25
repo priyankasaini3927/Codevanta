@@ -1,4 +1,4 @@
-"""Payload, M3 ownership, and Day 5 snapshot boundaries for ``analysis_run``.
+"""Payload, M3 ownership, Day 5 snapshot, and M9 persistence boundaries for ``analysis_run``.
 
 This module reuses the existing ``app.schemas.job.AnalysisRunPayload`` model as
 the single payload contract and converts invalid inputs into the documented safe
@@ -8,10 +8,11 @@ retrieval delegates to ``app.services.repository_snapshot_store.get``.
 
 The eventual handler execution sequence must call ``validate_analysis_run_ownership``
 before ``load_analysis_run_snapshot``. This module does not perform M4 lifecycle
-validation, GitHub/ref resolution, result persistence, or any job lifecycle
-writes; Microtask 7 delegates analysis execution to the existing
-``CodeAnalysisService`` without duplicating the analysis engine, and Microtask 8
-validates that its result matches the exact validated payload identity.
+validation, GitHub/ref resolution, or any job lifecycle writes; Microtask 7
+delegates analysis execution to the existing ``CodeAnalysisService`` without
+duplicating the analysis engine, Microtask 8 validates that its result matches
+the exact validated payload identity, and Microtask 9 persists the terminal
+result atomically with job-level idempotency.
 """
 
 from __future__ import annotations
@@ -25,6 +26,11 @@ from app.schemas.analysis import AnalysisRequest, RepositoryAnalysisResult
 from app.schemas.job import AnalysisRunPayload
 from app.schemas.repository_code import RepositoryCodeSnapshot
 from app.services import repository_snapshot_store
+from app.services.analysis_persistence_service import (
+    AnalysisPersistenceError,
+    AnalysisPersistenceService,
+    PersistedAnalysisRun,
+)
 from app.services.code_analysis_service import CodeAnalysisService
 from app.services.code_understanding_service import CodeUnderstandingService
 from app.worker.contracts import JobExecutionResult, JobFailureClass, JobOutcome
@@ -40,6 +46,8 @@ ANALYSIS_SNAPSHOT_INVALID_CODE = "analysis_snapshot_invalid"
 ANALYSIS_SNAPSHOT_MESSAGE = "Analysis run failed."
 ANALYSIS_INPUT_INVALID_CODE = "analysis_input_invalid"
 ANALYSIS_INPUT_INVALID_MESSAGE = "Analysis run failed."
+ANALYSIS_PERSISTENCE_FAILED_CODE = "analysis_persistence_failed"
+ANALYSIS_PERSISTENCE_MESSAGE = "Analysis results could not be persisted."
 
 
 def analysis_snapshot_error(code: str) -> TerminalJobError:
@@ -54,6 +62,15 @@ def analysis_input_invalid_error() -> TerminalJobError:
     return TerminalJobError(
         ANALYSIS_INPUT_INVALID_MESSAGE,
         code=ANALYSIS_INPUT_INVALID_CODE,
+    )
+
+
+def analysis_persistence_error() -> TerminalJobError:
+    """Return the safe terminal error for a failed or inconsistent persistence."""
+
+    return TerminalJobError(
+        ANALYSIS_PERSISTENCE_MESSAGE,
+        code=ANALYSIS_PERSISTENCE_FAILED_CODE,
     )
 
 
@@ -250,20 +267,60 @@ def validate_analysis_run_result_consistency(
     return result
 
 
+def persist_analysis_run_result(
+    *,
+    session_factory: Callable[[], Session],
+    payload: AnalysisRunPayload,
+    result: RepositoryAnalysisResult,
+    job_id: str,
+) -> PersistedAnalysisRun:
+    """Persist one M7/M8-validated terminal result with same-job idempotency.
+
+    Reuses M8 consistency validation before opening a short-lived persistence
+    session. Expensive analysis never runs inside this transaction. A replay of
+    the same ``job_id`` with matching repository and commit identities returns
+    the existing persisted run identity without inserting another run or
+    findings. Any persistence or identity-integrity failure raises a safe
+    terminal ``analysis_persistence_failed`` error with no internal details.
+    """
+
+    validated = validate_analysis_run_result_consistency(payload=payload, result=result)
+    if (
+        not isinstance(job_id, str)
+        or not job_id
+        or len(job_id) > 36
+        or not callable(session_factory)
+    ):
+        raise analysis_persistence_error() from None
+    try:
+        with session_factory() as session:
+            return AnalysisPersistenceService(
+                session, session_factory=session_factory
+            ).persist_terminal_result(validated, job_id=job_id)
+    except AnalysisPersistenceError:
+        raise analysis_persistence_error() from None
+    except Exception:  # noqa: BLE001 - map any unexpected persistence failure safely
+        raise analysis_persistence_error() from None
+
+
 __all__ = [
     "ANALYSIS_INPUT_INVALID_CODE",
     "ANALYSIS_INPUT_INVALID_MESSAGE",
     "ANALYSIS_INVALID_PAYLOAD_CODE",
     "ANALYSIS_INVALID_PAYLOAD_MESSAGE",
+    "ANALYSIS_PERSISTENCE_FAILED_CODE",
+    "ANALYSIS_PERSISTENCE_MESSAGE",
     "ANALYSIS_SNAPSHOT_INVALID_CODE",
     "ANALYSIS_SNAPSHOT_MESSAGE",
     "ANALYSIS_SNAPSHOT_MISSING_CODE",
     "analysis_input_invalid_error",
     "analysis_invalid_payload_error",
     "analysis_invalid_payload_result",
+    "analysis_persistence_error",
     "analysis_snapshot_error",
     "execute_analysis_run_engine",
     "load_analysis_run_snapshot",
+    "persist_analysis_run_result",
     "resolve_analysis_understanding_service",
     "validate_analysis_run_ownership",
     "validate_analysis_run_payload",

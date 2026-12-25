@@ -1,11 +1,12 @@
 
 from sqlalchemy import (
-    String,
     DateTime,
     ForeignKey,
-    Text,
-    func,
     Index,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -21,11 +22,20 @@ class AnalysisRun(Base):
             "repository_id",
             "started_at"
         ),
+        UniqueConstraint("job_id", name="uq_analysis_runs_job_id"),
     )
 
     id: Mapped[str] = mapped_column(
         String(36),
         primary_key=True
+    )
+
+    job_id: Mapped[str | None] = mapped_column(
+        String(36).with_variant(
+            String(36, collation="utf8mb4_bin"),
+            "mysql",
+        ),
+        nullable=True,
     )
 
     repository_id: Mapped[str] = mapped_column(
