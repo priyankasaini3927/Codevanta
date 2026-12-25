@@ -8,8 +8,9 @@ retrieval delegates to ``app.services.repository_snapshot_store.get``.
 
 The eventual handler execution sequence must call ``validate_analysis_run_ownership``
 before ``load_analysis_run_snapshot``. This module does not perform M4 lifecycle
-validation, GitHub/ref resolution, analysis execution, persistence, or any job
-lifecycle writes.
+validation, GitHub/ref resolution, result persistence, or any job lifecycle
+writes; Microtask 7 delegates analysis execution to the existing
+``CodeAnalysisService`` without duplicating the analysis engine.
 """
 
 from __future__ import annotations
@@ -19,9 +20,11 @@ from collections.abc import Callable, Mapping
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
+from app.schemas.analysis import AnalysisRequest, RepositoryAnalysisResult
 from app.schemas.job import AnalysisRunPayload
 from app.schemas.repository_code import RepositoryCodeSnapshot
 from app.services import repository_snapshot_store
+from app.services.code_analysis_service import CodeAnalysisService
 from app.services.code_understanding_service import CodeUnderstandingService
 from app.worker.contracts import JobExecutionResult, JobFailureClass, JobOutcome
 from app.worker.errors import TerminalJobError
@@ -164,6 +167,43 @@ def resolve_analysis_understanding_service(
     return CodeUnderstandingService()
 
 
+def execute_analysis_run_engine(
+    *,
+    snapshot: RepositoryCodeSnapshot,
+    understanding_service: CodeUnderstandingService | None = None,
+    analysis_service: CodeAnalysisService | None = None,
+) -> RepositoryAnalysisResult:
+    """Run the existing Day 7 analysis engine for one loaded snapshot.
+
+    Must be called only after ``load_analysis_run_snapshot`` has finished its
+    short-lived read session (rollback and close) so that analysis runs outside
+    any DB transaction. When no ``analysis_service`` is injected, this resolves
+    the M6 ``CodeUnderstandingService`` instance and passes that exact object
+    into ``CodeAnalysisService(understanding_service=..., persistence=None)``;
+    understanding executes exactly once inside ``CodeAnalysisService.analyze()``
+    and is never called directly by the handler.
+
+    An injected ``analysis_service`` is used as supplied, without replacement or
+    mutation, so tests can supply controlled engine instances. The exact
+    ``RepositoryAnalysisResult`` returned by ``analyze()`` is returned unchanged
+    with its ``complete``, ``partial_static``, or ``failed`` outcome. Engine
+    exceptions propagate unchanged; result persistence (M9) and failure
+    orchestration (M10) are later microtasks. The handler performs no GitHub
+    access, repository retrieval, source execution, or subprocess work of its
+    own.
+    """
+
+    if analysis_service is None:
+        selected_understanding = resolve_analysis_understanding_service(
+            understanding_service=understanding_service
+        )
+        analysis_service = CodeAnalysisService(
+            understanding_service=selected_understanding,
+            persistence=None,
+        )
+    return analysis_service.analyze(snapshot, request=AnalysisRequest())
+
+
 __all__ = [
     "ANALYSIS_INVALID_PAYLOAD_CODE",
     "ANALYSIS_INVALID_PAYLOAD_MESSAGE",
@@ -173,6 +213,7 @@ __all__ = [
     "analysis_invalid_payload_error",
     "analysis_invalid_payload_result",
     "analysis_snapshot_error",
+    "execute_analysis_run_engine",
     "load_analysis_run_snapshot",
     "resolve_analysis_understanding_service",
     "validate_analysis_run_ownership",
