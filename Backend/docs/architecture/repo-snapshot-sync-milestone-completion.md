@@ -1,14 +1,15 @@
-﻿# Repo Snapshot Sync Milestone Completion (M6-M8, M10)
+﻿# Repo Snapshot Sync Milestone Completion (M6-M8, M10-M11)
 
 ## Status
 
-This record documents the evidence-backed completion assessment for Day 5 milestones **M6**, **M7**, **M8**, and **M10** for `repo_snapshot_sync`.
+This record documents the evidence-backed completion assessment for Day 5 milestones **M6**, **M7**, **M8**, **M10**, and **M11** for `repo_snapshot_sync`.
 
 - Scope: documentation-only completion record.
 - Implementation/tests/migrations: unchanged by this record.
-- Source of truth for contract scope: `Backend/docs/architecture/repo-snapshot-sync-handler-contract.md` (roadmap rows 6-8, 10).
+- Source of truth for contract scope: `Backend/docs/architecture/repo-snapshot-sync-handler-contract.md` (roadmap rows 6-8, 10-11).
 - M6-M8 runtime baseline inspected: HEAD `3db76e6 feat(worker): implement repository snapshot sync handler` (read-only verification only).
 - M10 audit/regression baseline inspected: HEAD `1dda74a` (read-only verification only).
+- M11 real-MySQL integration baseline inspected: HEAD `117dbd5` (read-only verification only).
 
 ## M6 - Existing Retrieval Service Integration
 
@@ -194,10 +195,72 @@ The following findings remain unchanged and are **not** marked complete by M6/M7
    - The handler contains that mapping for `GitHubResourceNotFoundError`, but the real GitHub client currently classifies 404/410 as `GitHubResourceNotFoundError` only when `allow_missing=True`; commit/tree retrieval calls do not set `allow_missing=True`.
    - This can make real commit/tree 404/410 classify as retryable provider-unavailable. It is a separate contract/implementation alignment item and is not changed by this record.
 
+## M11 - MySQL Integration Tests
+
+### Contract scope
+
+**Contract source:** `Backend/docs/architecture/repo-snapshot-sync-handler-contract.md` (§10 roadmap row 11 / original task row 11).
+
+**M11 scope (authoritative):** opt-in real-MySQL integration coverage (`CODEVANTA_TEST_MYSQL_URL`) for binary collation uniqueness for enqueue keys; binary `commit_sha` and parent-compatible `repository_id` collation for snapshot `(repository_id, commit_sha)`; surrogate-UUID PK and portable length checks; linear migration from `f6a7b8c9d0e1`; strict JSON dictionary round-trip; `RepositorySnapshotPersistenceLimits` size limits (including 1,000 skipped-file rejection and terminal error-1153 classification); UTC timestamps; and transaction-isolation duplicate-save behavior.
+
+**Dependencies / scope boundary:** P4, M9, M10. M11 is opt-in real-MySQL integration coverage only. No new production behavior or schema changes. No changes to unrelated M10 failure taxonomy or other outstanding findings.
+
+### Real-MySQL integration run (fresh)
+
+- Environment: opt-in `CODEVANTA_TEST_MYSQL_URL` mechanism; dedicated scratch database `codevanta_enqueue_test_m11`; scratch DB URL passed the project's `mysql_scratch_url()` safety validation (isolated loopback scratch DB). No production database was used.
+- MySQL server version: **8.0.46**.
+- Modules executed (9):
+
+1. `tests/test_repository_snapshot_store_mysql.py`
+2. `tests/test_job_enqueue_mysql.py`
+3. `tests/test_worker_discovery_mysql.py`
+4. `tests/test_worker_claim_mysql.py`
+5. `tests/test_worker_completion_mysql.py`
+6. `tests/test_worker_failure_mysql.py`
+7. `tests/test_worker_heartbeat_mysql.py`
+8. `tests/test_worker_recovery_mysql.py`
+9. `tests/test_worker_timeout_mysql.py`
+
+- Result: **51 passed in 48.11 seconds** (0 failures).
+
+### Snapshot-store focused run
+
+- Module: `tests/test_repository_snapshot_store_mysql.py`
+- Result: **8 passed in 38.18 seconds**.
+- This focused run is included in the nine-module suite's 51 tests above; counts are not additive.
+
+### Acceptance evidence
+
+| M11 acceptance area | Evidence (real MySQL / integration) |
+|---|---|
+| Binary collation behavior and enqueue-key uniqueness | `tests/test_job_enqueue_mysql.py` (real MySQL/InnoDB): case-variant executable/marker idempotency keys remain distinct under binary collation; exact-key idempotency/conflict behavior and concurrent enqueue race behavior verified on the scratch MySQL DB. |
+| Snapshot `commit_sha` binary comparison and repository ID collation compatibility | `tests/test_repository_snapshot_store_mysql.py::test_mysql_snapshot_schema_collations_fk_and_checks` confirms `commit_sha` uses `utf8mb4_bin` and `repository_id` collation matches the parent `repositories.id` collation; `test_mysql_binary_collation_makes_case_variant_shas_distinct` proves case-variant SHAs are distinct rows on real MySQL. |
+| Surrogate UUID primary key metadata | `tests/test_repository_snapshot_store_mysql.py::test_mysql_snapshot_schema_collations_fk_and_checks` asserts real MySQL `information_schema` primary-key metadata: `KEY_COLUMN_USAGE` shows `('id', 1)` for `PRIMARY`, `TABLE_CONSTRAINTS` shows `PRIMARY KEY`, and `COLUMNS` shows `id` is `varchar(36)`, `NOT NULL`, `PRI`. |
+| Portable length CHECK constraints (including real invalid-value rejection) | `tests/test_repository_snapshot_store_mysql.py::test_mysql_snapshot_schema_collations_fk_and_checks` confirms both CHECK constraint names exist on real MySQL; `test_mysql_length_constraints_reject_invalid_values` executes invalid inserts against real MySQL and asserts actual rejection (MySQL errno 3819 / check-constraint error carrying the expected constraint name) for `ck_repository_snapshots_repository_id_length` (35-char repository_id) and `ck_repository_snapshots_commit_sha_length` (39-char commit_sha), with rollback leaving no partial/invalid rows. |
+| Linear Alembic migration from `f6a7b8c9d0e1` | `tests/test_repository_snapshot_store_mysql.py` uses the validated scratch DB fixture that resets the scratch DB and runs Alembic upgrade to head (`run_alembic`/`assert_alembic_ok`) before snapshot tests; migration `a7b8c9d0e1f2_add_repository_snapshots.py` is linearly revised from `f6a7b8c9d0e1` and was applied successfully on the real MySQL scratch DB. |
+| Strict JSON dictionary round-trip and corrupt JSON rejection | `tests/test_repository_snapshot_store_mysql.py::test_mysql_save_get_no_overwrite_native_json_and_utc` verifies typed MySQL JSON reads back as a Python `dict` equal to `model_dump(mode="json")` (native JSON column) with no overwrite on duplicate save; `test_mysql_skipped_file_limit_and_corrupt_json` verifies corrupt stored JSON is rejected by strict read (no silent repair). |
+| Persistence size limits (1,000 skipped accepted / 1,001 rejected) | `tests/test_repository_snapshot_store_mysql.py::test_mysql_skipped_file_limit_and_corrupt_json` persists a snapshot with 1,000 skipped files and rejects 1,001 skipped files as terminal `repo_snapshot_too_large` (`RepositorySnapshotTooLargeError`) on the real MySQL-backed persistence path. |
+| UTC timestamp behavior | `tests/test_repository_snapshot_store_mysql.py` verifies snapshot `created_at` is UTC-consistent on real MySQL; worker MySQL suites verify UTC session/second-precision timestamp behavior for jobs (`test_job_enqueue_mysql.py`, `test_worker_discovery_mysql.py`, claim/completion/failure/heartbeat/recovery/timeout MySQL tests). |
+| REPEATABLE READ duplicate detection and concurrent save behavior | `tests/test_repository_snapshot_store_mysql.py::test_mysql_repeatable_read_stale_snapshot_detects_competing_insert` proves a stale REPEATABLE READ snapshot still detects a committed competing insert (no overwrite/false success); `test_mysql_concurrent_saves_insert_once_without_overwriting` proves two real MySQL sessions/threads racing on the same identity yield one insert/one duplicate outcome with no overwrite. |
+| Worker lifecycle integration (discovery/claim/completion/failure/heartbeat/recovery/timeout) | Real-MySQL worker suites passed in the same 9-module run: `test_worker_discovery_mysql.py`, `test_worker_claim_mysql.py`, `test_worker_completion_mysql.py`, `test_worker_failure_mysql.py`, `test_worker_heartbeat_mysql.py`, `test_worker_recovery_mysql.py`, `test_worker_timeout_mysql.py` (discovery predicates/order/limits/read-only/UTC boundary; claim fencing/concurrency; completion/failure/heartbeat/recovery lease fencing and token-exactness; timeout failure fencing/exhaustion with no late stale overwrite). |
+
+### Error-1153 evidence (precise; limitation preserved)
+
+- Production implementation (`Backend/app/services/repository_snapshot_store.py`): `save_if_absent()` translates MySQL errno 1153 (`ER_NET_PACKET_TOO_LARGE`) into `RepositorySnapshotTooLargeError`, preserving the terminal error code `repo_snapshot_too_large` (and safe message classification path).
+- Unit test `tests/test_repository_snapshot_persistence.py::test_mysql_1153_is_terminal_too_large_before_generic_operational_error` verifies: injected SQLAlchemy `OperationalError` with errno 1153 becomes the expected terminal `repo_snapshot_too_large` error; the public error message is safe; other operational errors remain operational errors; integrity errors are not incorrectly converted.
+- Handler-level classification is also covered by deterministic simulation (`tests/test_repo_snapshot_sync_handler.py::test_mysql_packet_too_large_1153_is_terminal`).
+
+**Mandatory limitation:** The MySQL server itself did **not** generate errno 1153 during these integration runs. Error-1153 classification was verified through an injected `OperationalError` (and deterministic simulation), not a real server-generated packet-too-large failure. The observed MySQL global and session `max_allowed_packet` values were both **67,108,864 bytes (64 MiB)**. No server configuration was changed to force this error. This record does not claim that every possible MySQL packet-size failure was reproduced.
+
+### Completion verdict
+
+**M11 is complete** based on the contract's opt-in real-MySQL integration and error-classification coverage (P4/M9/M10 dependency scope), with the server-generated-1153 limitation explicitly preserved. No new production behavior or schema changes were required for M11. No unrelated M10 failure taxonomy or other outstanding findings were changed.
+
 ## Completion Record
 
 - M6: complete by existing M5 integration of P2 + P3 DB-free single-repository retrieval path (no separate M6 implementation required).
 - M7: PASS / no-code conclusion for ownership/eligibility inaccessibility denial paths covered by M3 + M5 Phase 1.
 - M8: PASS / no-code conclusion for deleted/suspended/missing installation lifecycle denial paths covered by M4 + M5 Phase 1.
 - M10: PASS / no-code conclusion. Existing implementation and tests satisfy failure-path acceptance criteria (terminal/retryable taxonomy, safe `handler_error`, `execution_timeout`, `job.lease_lost` fencing, M3/M4 denials, retry/exhaustion, provider/DB availability/oversize/packet-too-large failures). Fresh regression evidence: 808 passed in 9.01s across the 13 listed modules; no production or test-code changes required.
+- M11: PASS / complete (opt-in real-MySQL integration). Nine integration modules passed (**51 passed in 48.11s**, MySQL 8.0.46, dedicated scratch DB `codevanta_enqueue_test_m11`, validated by `mysql_scratch_url()`; no production DB). Snapshot-store focused run: **8 passed in 38.18s** (included in the 51; not additive). Contract acceptance evidence covered (collation/PK/length checks with real invalid-value rejection, migration from `f6a7b8c9d0e1`, strict JSON round-trip/corrupt rejection, 1,000/1,001 skipped-file limit, UTC timestamps, REPEATABLE READ/concurrent duplicate-save, worker lifecycle MySQL suites). Error-1153 classification verified by injected/simulated `OperationalError` (not server-generated); `max_allowed_packet` observed 67,108,864 bytes (global/session), unchanged. No production/schema changes.
 - Outstanding findings listed above remain open and intentionally unchanged.

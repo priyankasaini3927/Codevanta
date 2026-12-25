@@ -13,7 +13,7 @@ import threading
 import pytest
 from pydantic import ValidationError
 from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.models.repository_snapshot import RepositorySnapshot
@@ -132,6 +132,43 @@ def test_mysql_snapshot_schema_collations_fk_and_checks(mysql_snapshot_engine) -
         assert collations["repository_id"] == parent_collation
         assert collations["commit_sha"] == "utf8mb4_bin"
 
+        pk_rows = connection.execute(
+            text(
+                "SELECT COLUMN_NAME, ORDINAL_POSITION "
+                "FROM information_schema.KEY_COLUMN_USAGE "
+                "WHERE TABLE_SCHEMA = DATABASE() "
+                "AND TABLE_NAME = 'repository_snapshots' "
+                "AND CONSTRAINT_NAME = 'PRIMARY' "
+                "ORDER BY ORDINAL_POSITION"
+            )
+        ).all()
+        assert [(row[0], row[1]) for row in pk_rows] == [("id", 1)]
+
+        pk_constraint_rows = connection.execute(
+            text(
+                "SELECT CONSTRAINT_NAME "
+                "FROM information_schema.TABLE_CONSTRAINTS "
+                "WHERE TABLE_SCHEMA = DATABASE() "
+                "AND TABLE_NAME = 'repository_snapshots' "
+                "AND CONSTRAINT_TYPE = 'PRIMARY KEY'"
+            )
+        ).scalars().all()
+        assert pk_constraint_rows == ["PRIMARY"]
+
+        id_column = connection.execute(
+            text(
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, EXTRA "
+                "FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() "
+                "AND TABLE_NAME = 'repository_snapshots' "
+                "AND COLUMN_NAME = 'id'"
+            )
+        ).one()
+        assert id_column[0] == "id"
+        assert str(id_column[1]).lower() == "varchar(36)"
+        assert id_column[2] == "NO"
+        assert id_column[3] == "PRI"
+
         delete_rules = connection.execute(
             text(
                 "SELECT DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS "
@@ -224,6 +261,68 @@ def test_mysql_restrict_fk_protects_historical_snapshots(mysql_snapshot_engine) 
         )
     with Session(mysql_snapshot_engine) as db:
         assert get(db, REPOSITORY_ID, COMMIT_SHA) is not None
+
+
+def _assert_length_check_rejected(
+    mysql_snapshot_engine,
+    *,
+    repository_id: str,
+    commit_sha: str,
+    constraint_name: str,
+) -> None:
+    snapshot_id = "44444444-4444-4444-4444-444444444444"
+    with (
+        pytest.raises((IntegrityError, OperationalError)) as exc_info,
+        mysql_snapshot_engine.begin() as connection,
+    ):
+        connection.execute(
+            text(
+                "INSERT INTO repository_snapshots "
+                "(id, repository_id, commit_sha, snapshot_json) "
+                "VALUES (:id, :repository_id, :commit_sha, CAST('{}' AS JSON))"
+            ),
+            {
+                "id": snapshot_id,
+                "repository_id": repository_id,
+                "commit_sha": commit_sha,
+            },
+        )
+
+    err = exc_info.value.orig
+    err_args = getattr(err, "args", ())
+    # MySQL 8.0.16+ CHECK violations are raised as errno 3819 (HY000).
+    assert err_args and err_args[0] == 3819
+    message = " ".join(str(arg) for arg in err_args)
+    assert constraint_name in message
+
+    with mysql_snapshot_engine.connect() as connection:
+        count = connection.execute(
+            text("SELECT COUNT(*) FROM repository_snapshots WHERE id = :id"),
+            {"id": snapshot_id},
+        ).scalar_one()
+        assert count == 0
+
+
+def test_mysql_length_constraints_reject_invalid_values(mysql_snapshot_engine) -> None:
+    """Real MySQL rejects invalid identifier lengths and leaves no partial row."""
+    _assert_length_check_rejected(
+        mysql_snapshot_engine,
+        repository_id="1" * 35,
+        commit_sha=COMMIT_SHA,
+        constraint_name="ck_repository_snapshots_repository_id_length",
+    )
+    _assert_length_check_rejected(
+        mysql_snapshot_engine,
+        repository_id=REPOSITORY_ID,
+        commit_sha="a" * 39,
+        constraint_name="ck_repository_snapshots_commit_sha_length",
+    )
+
+    with mysql_snapshot_engine.connect() as connection:
+        assert (
+            connection.execute(text("SELECT COUNT(*) FROM repository_snapshots")).scalar_one()
+            == 0
+        )
 
 
 def test_mysql_skipped_file_limit_and_corrupt_json(mysql_snapshot_engine) -> None:
