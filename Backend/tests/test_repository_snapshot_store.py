@@ -4,6 +4,9 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from app.core.repository_snapshot_limits import (
+    RepositorySnapshotPersistenceLimits,
+)
 from app.database.base import Base
 from app.models.repository import Repository
 from app.models.repository_snapshot import RepositorySnapshot
@@ -12,11 +15,11 @@ from app.schemas.repository_code import (
     SkippedRepositoryFile,
 )
 from app.services.repository_snapshot_store import (
-    AGGREGATED_SKIPPED_PATH,
-    MAX_SKIPPED_FILES,
-    load_snapshot,
-    normalize_snapshot,
+    RepositorySnapshotTooLargeError,
+    canonical_snapshot_json_bytes,
+    get,
     save_if_absent,
+    validate_snapshot_for_persistence,
 )
 
 
@@ -24,8 +27,6 @@ from app.services.repository_snapshot_store import (
 def db():
     engine = create_engine("sqlite+pysqlite:///:memory:")
 
-    # Create only the tables required by these tests.
-    # Avoid unrelated MySQL-specific column types in other models.
     Base.metadata.create_all(
         engine,
         tables=[
@@ -49,7 +50,6 @@ def db():
                 is_active=True,
             )
         )
-
         session.commit()
 
         yield session, repository_id
@@ -72,21 +72,20 @@ def make_snapshot(repository_id: str) -> RepositoryCodeSnapshot:
     )
 
 
-def test_normalize_snapshot_returns_json_compatible_dict(db):
+def test_validate_snapshot_returns_json_compatible_dict(db):
     _, repository_id = db
-
     snapshot = make_snapshot(repository_id)
-    data, serialized_size = normalize_snapshot(snapshot)
+
+    data = validate_snapshot_for_persistence(snapshot)
 
     assert isinstance(data, dict)
     assert isinstance(data["files"], list)
     assert isinstance(data["skipped_files"], list)
-    assert serialized_size > 0
+    assert canonical_snapshot_json_bytes(data)
 
 
-def test_skipped_files_are_bounded_with_aggregation_sentinel(db):
+def test_excessive_skipped_files_are_rejected(db):
     _, repository_id = db
-
     snapshot = make_snapshot(repository_id)
 
     snapshot.skipped_files = [
@@ -94,30 +93,29 @@ def test_skipped_files_are_bounded_with_aggregation_sentinel(db):
             file_path=f"src/file_{index}.txt",
             reason="unsupported_extension",
         )
-        for index in range(MAX_SKIPPED_FILES + 1)
+        for index in range(2)
     ]
 
-    data, _ = normalize_snapshot(snapshot)
+    limits = RepositorySnapshotPersistenceLimits(max_skipped_files=1)
 
-    assert len(data["skipped_files"]) == MAX_SKIPPED_FILES + 1
-    assert data["skipped_files"][-1]["file_path"] == AGGREGATED_SKIPPED_PATH
+    with pytest.raises(RepositorySnapshotTooLargeError):
+        validate_snapshot_for_persistence(snapshot, limits=limits)
 
 
 def test_save_and_load_snapshot(db):
     session, repository_id = db
-
     snapshot = make_snapshot(repository_id)
 
     saved = save_if_absent(session, snapshot)
     session.commit()
 
-    loaded = load_snapshot(
+    loaded = get(
         session,
         repository_id,
         snapshot.commit_sha,
     )
 
-    assert saved is not None
+    assert saved is True
     assert loaded is not None
     assert loaded.repository_id == snapshot.repository_id
     assert loaded.commit_sha == snapshot.commit_sha
@@ -125,7 +123,6 @@ def test_save_and_load_snapshot(db):
 
 def test_save_if_absent_does_not_duplicate_same_commit(db):
     session, repository_id = db
-
     snapshot = make_snapshot(repository_id)
 
     first = save_if_absent(session, snapshot)
@@ -133,7 +130,8 @@ def test_save_if_absent_does_not_duplicate_same_commit(db):
 
     second = save_if_absent(session, snapshot)
 
-    assert first.id == second.id
+    assert first is True
+    assert second is False
 
     rows = (
         session.query(RepositorySnapshot)
