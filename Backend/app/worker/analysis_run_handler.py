@@ -1,11 +1,15 @@
-"""Defensive payload-validation and M3 ownership boundaries for ``analysis_run``.
+"""Payload, M3 ownership, and Day 5 snapshot boundaries for ``analysis_run``.
 
 This module reuses the existing ``app.schemas.job.AnalysisRunPayload`` model as
 the single payload contract and converts invalid inputs into the documented safe
 terminal ``analysis_invalid_payload`` failure. Ownership authorization delegates
-to the existing M3 predicate without duplicating its checks. It does not perform
-installation lifecycle validation, snapshot retrieval, analysis execution,
-persistence, or any job lifecycle writes.
+to the existing M3 predicate without duplicating its checks, and snapshot
+retrieval delegates to ``app.services.repository_snapshot_store.get``.
+
+The eventual handler execution sequence must call ``validate_analysis_run_ownership``
+before ``load_analysis_run_snapshot``. This module does not perform M4 lifecycle
+validation, GitHub/ref resolution, analysis execution, persistence, or any job
+lifecycle writes.
 """
 
 from __future__ import annotations
@@ -16,6 +20,8 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.schemas.job import AnalysisRunPayload
+from app.schemas.repository_code import RepositoryCodeSnapshot
+from app.services import repository_snapshot_store
 from app.worker.contracts import JobExecutionResult, JobFailureClass, JobOutcome
 from app.worker.errors import TerminalJobError
 from app.worker.repo_snapshot_ownership import (
@@ -24,6 +30,15 @@ from app.worker.repo_snapshot_ownership import (
 
 ANALYSIS_INVALID_PAYLOAD_CODE = "analysis_invalid_payload"
 ANALYSIS_INVALID_PAYLOAD_MESSAGE = "Analysis run failed."
+ANALYSIS_SNAPSHOT_MISSING_CODE = "analysis_snapshot_missing"
+ANALYSIS_SNAPSHOT_INVALID_CODE = "analysis_snapshot_invalid"
+ANALYSIS_SNAPSHOT_MESSAGE = "Analysis run failed."
+
+
+def analysis_snapshot_error(code: str) -> TerminalJobError:
+    """Return the safe terminal error for a missing or invalid analysis snapshot."""
+
+    return TerminalJobError(ANALYSIS_SNAPSHOT_MESSAGE, code=code)
 
 
 def analysis_invalid_payload_error() -> TerminalJobError:
@@ -89,11 +104,55 @@ def validate_analysis_run_ownership(
             session.close()
 
 
+def load_analysis_run_snapshot(
+    *,
+    session_factory: Callable[[], Session],
+    payload: AnalysisRunPayload,
+) -> RepositoryCodeSnapshot:
+    """Load the commit-pinned snapshot for a validated analysis payload.
+
+    Must be called only after ``validate_analysis_run_ownership`` in the eventual
+    handler sequence. Uses one short-lived, read-only session for the existing
+    ``repository_snapshot_store.get`` call and always rolls back and closes it.
+    Missing or corrupt/inconsistent snapshot data maps to the documented safe
+    terminal ``analysis_snapshot_missing`` / ``analysis_snapshot_invalid`` errors
+    without exposing source, identities, or validation details and without any
+    repair, overwrite, or deletion.
+    """
+
+    session = session_factory()
+    try:
+        try:
+            snapshot = repository_snapshot_store.get(
+                session, payload.repository_id, payload.commit_sha
+            )
+        except ValidationError:
+            raise analysis_snapshot_error(ANALYSIS_SNAPSHOT_INVALID_CODE) from None
+        if snapshot is None:
+            raise analysis_snapshot_error(ANALYSIS_SNAPSHOT_MISSING_CODE)
+        if (
+            snapshot.repository_id != payload.repository_id
+            or snapshot.commit_sha != payload.commit_sha
+        ):
+            raise analysis_snapshot_error(ANALYSIS_SNAPSHOT_INVALID_CODE)
+        return snapshot
+    finally:
+        try:
+            session.rollback()
+        finally:
+            session.close()
+
+
 __all__ = [
     "ANALYSIS_INVALID_PAYLOAD_CODE",
     "ANALYSIS_INVALID_PAYLOAD_MESSAGE",
+    "ANALYSIS_SNAPSHOT_INVALID_CODE",
+    "ANALYSIS_SNAPSHOT_MESSAGE",
+    "ANALYSIS_SNAPSHOT_MISSING_CODE",
     "analysis_invalid_payload_error",
     "analysis_invalid_payload_result",
+    "analysis_snapshot_error",
+    "load_analysis_run_snapshot",
     "validate_analysis_run_ownership",
     "validate_analysis_run_payload",
 ]
