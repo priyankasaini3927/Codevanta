@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from app.schemas.job import AnalysisRunPayload
 from app.schemas.repository_code import RepositoryCodeSnapshot
 from app.services import repository_snapshot_store
+from app.services.code_understanding_service import CodeUnderstandingService
 from app.worker.contracts import JobExecutionResult, JobFailureClass, JobOutcome
 from app.worker.errors import TerminalJobError
 from app.worker.repo_snapshot_ownership import (
@@ -143,6 +144,26 @@ def load_analysis_run_snapshot(
             session.close()
 
 
+def resolve_analysis_understanding_service(
+    *,
+    understanding_service: CodeUnderstandingService | None = None,
+) -> CodeUnderstandingService:
+    """Select the existing ``CodeUnderstandingService`` instance for analysis.
+
+    Returns an injected instance unchanged, or constructs one default instance
+    with ``CodeUnderstandingService()`` when none is supplied. This is a
+    dependency-injection seam only: it never calls ``understand_repository_code``.
+
+    Microtask 7 must pass this exact instance into
+    ``CodeAnalysisService(understanding_service=...)`` so that
+    ``CodeAnalysisService.analyze()`` performs understanding exactly once.
+    """
+
+    if understanding_service is not None:
+        return understanding_service
+    return CodeUnderstandingService()
+
+
 __all__ = [
     "ANALYSIS_INVALID_PAYLOAD_CODE",
     "ANALYSIS_INVALID_PAYLOAD_MESSAGE",
@@ -153,6 +174,7 @@ __all__ = [
     "analysis_invalid_payload_result",
     "analysis_snapshot_error",
     "load_analysis_run_snapshot",
+    "resolve_analysis_understanding_service",
     "validate_analysis_run_ownership",
     "validate_analysis_run_payload",
 ]
