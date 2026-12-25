@@ -39,7 +39,8 @@ CONTRACT = "d2e3f4a5b6c7"  # drop job_kind temporary default
 ATTEMPT_CHECK = "e5f6a7b8c9d0"  # add job attempt-budget CHECK
 COLLATION = "f6a7b8c9d0e1"  # binary collation for keys/state columns
 SNAPSHOTS = "a7b8c9d0e1f2"  # durable repository snapshots
-HEAD = SNAPSHOTS
+ANALYSIS_JOB_ID = "c9d0e1f2a3b4"  # nullable unique analysis_runs.job_id
+HEAD = ANALYSIS_JOB_ID
 MIGRATION_DB_PREFIX = "codevanta_migration_test_"
 
 
@@ -72,21 +73,31 @@ def test_migration_history_remains_linear() -> None:
     attempt_check = script.get_revision(ATTEMPT_CHECK)
     collation = script.get_revision(COLLATION)
     snapshots = script.get_revision(SNAPSHOTS)
+    analysis_job_id = script.get_revision(ANALYSIS_JOB_ID)
     assert all(
         revision is not None
-        for revision in (expand, contract, attempt_check, collation, snapshots)
+        for revision in (
+            expand,
+            contract,
+            attempt_check,
+            collation,
+            snapshots,
+            analysis_job_id,
+        )
     )
     assert expand.down_revision == PREVIOUS
     assert contract.down_revision == EXPAND
     assert attempt_check.down_revision == CONTRACT
     assert collation.down_revision == ATTEMPT_CHECK
     assert snapshots.down_revision == COLLATION
+    assert analysis_job_id.down_revision == SNAPSHOTS
     # Single-parent chain: no merge/branch revisions were introduced.
     assert isinstance(expand.down_revision, str)
     assert isinstance(contract.down_revision, str)
     assert isinstance(attempt_check.down_revision, str)
     assert isinstance(collation.down_revision, str)
     assert isinstance(snapshots.down_revision, str)
+    assert isinstance(analysis_job_id.down_revision, str)
 
 
 def test_expand_migration_uses_atomic_default_backfill() -> None:
