@@ -771,6 +771,35 @@ def test_runtime_end_to_end_success_with_test_only_enqueue(db_env) -> None:
     assert state["attempts"] == 1
     assert state["lease_token"] is None
     assert len(_snapshot_rows(engine)) == 1
+
+    # Strict read: proves persisted row exists for the expected repo+commit and
+    # that stored JSON validates as a RepositoryCodeSnapshot (no corruption).
+    with Session(engine) as db:
+        snapshot = repository_snapshot_store.get(db, REPOSITORY_ID, COMMIT_SHA)
+    assert snapshot is not None
+    assert snapshot.repository_id == REPOSITORY_ID
+    assert snapshot.github_repo_id == 42
+    assert snapshot.repository_name == "repo"
+    assert snapshot.repository_full_name == "org/repo"
+    assert snapshot.commit_sha == COMMIT_SHA
+    assert snapshot.total_tree_entries == 1
+    assert snapshot.selected_file_count == 1
+    assert snapshot.retrieved_file_count == 1
+    assert snapshot.skipped_files == []
+    assert len(snapshot.files) == 1
+    persisted_file = snapshot.files[0]
+    assert persisted_file.repository_id == REPOSITORY_ID
+    assert persisted_file.github_repo_id == 42
+    assert persisted_file.repository_name == "repo"
+    assert persisted_file.commit_sha == COMMIT_SHA
+    assert persisted_file.file_path == "sample.py"
+    assert persisted_file.file_name == "sample.py"
+    assert persisted_file.file_extension == ".py"
+    assert persisted_file.detected_language == "Python"
+    assert persisted_file.file_size == len(SOURCE.encode("utf-8"))
+    assert persisted_file.source_content == SOURCE
+    assert persisted_file.directory_hierarchy == []
+
     assert any(e.get("event") == "job.succeeded" for e in events)
     for logged_event in events:
         assert set(logged_event) <= {
