@@ -10,7 +10,8 @@ The eventual handler execution sequence must call ``validate_analysis_run_owners
 before ``load_analysis_run_snapshot``. This module does not perform M4 lifecycle
 validation, GitHub/ref resolution, result persistence, or any job lifecycle
 writes; Microtask 7 delegates analysis execution to the existing
-``CodeAnalysisService`` without duplicating the analysis engine.
+``CodeAnalysisService`` without duplicating the analysis engine, and Microtask 8
+validates that its result matches the exact validated payload identity.
 """
 
 from __future__ import annotations
@@ -37,12 +38,23 @@ ANALYSIS_INVALID_PAYLOAD_MESSAGE = "Analysis run failed."
 ANALYSIS_SNAPSHOT_MISSING_CODE = "analysis_snapshot_missing"
 ANALYSIS_SNAPSHOT_INVALID_CODE = "analysis_snapshot_invalid"
 ANALYSIS_SNAPSHOT_MESSAGE = "Analysis run failed."
+ANALYSIS_INPUT_INVALID_CODE = "analysis_input_invalid"
+ANALYSIS_INPUT_INVALID_MESSAGE = "Analysis run failed."
 
 
 def analysis_snapshot_error(code: str) -> TerminalJobError:
     """Return the safe terminal error for a missing or invalid analysis snapshot."""
 
     return TerminalJobError(ANALYSIS_SNAPSHOT_MESSAGE, code=code)
+
+
+def analysis_input_invalid_error() -> TerminalJobError:
+    """Return the safe terminal error for invalid analysis input consistency."""
+
+    return TerminalJobError(
+        ANALYSIS_INPUT_INVALID_MESSAGE,
+        code=ANALYSIS_INPUT_INVALID_CODE,
+    )
 
 
 def analysis_invalid_payload_error() -> TerminalJobError:
@@ -204,12 +216,49 @@ def execute_analysis_run_engine(
     return analysis_service.analyze(snapshot, request=AnalysisRequest())
 
 
+def validate_analysis_run_result_consistency(
+    *,
+    payload: AnalysisRunPayload,
+    result: RepositoryAnalysisResult,
+) -> RepositoryAnalysisResult:
+    """Verify that an M7 result belongs to the exact validated payload identity.
+
+    Requires an actual ``AnalysisRunPayload`` instance and compares the result's
+    ``repository_id`` and ``commit_sha`` against the canonical values already
+    established by that payload without revalidating or normalizing them. The
+    original result is returned unchanged when both identities match; any other
+    payload or result object, missing/malformed identity field, or mismatch
+    raises a safe terminal ``analysis_input_invalid`` error with a generic
+    message and no internal details.
+    """
+
+    if not isinstance(payload, AnalysisRunPayload):
+        raise analysis_input_invalid_error() from None
+    if not isinstance(result, RepositoryAnalysisResult):
+        raise analysis_input_invalid_error() from None
+    try:
+        matches = (
+            isinstance(result.repository_id, str)
+            and isinstance(result.commit_sha, str)
+            and result.repository_id == payload.repository_id
+            and result.commit_sha == payload.commit_sha
+        )
+    except (AttributeError, TypeError, ValueError):
+        matches = False
+    if not matches:
+        raise analysis_input_invalid_error() from None
+    return result
+
+
 __all__ = [
+    "ANALYSIS_INPUT_INVALID_CODE",
+    "ANALYSIS_INPUT_INVALID_MESSAGE",
     "ANALYSIS_INVALID_PAYLOAD_CODE",
     "ANALYSIS_INVALID_PAYLOAD_MESSAGE",
     "ANALYSIS_SNAPSHOT_INVALID_CODE",
     "ANALYSIS_SNAPSHOT_MESSAGE",
     "ANALYSIS_SNAPSHOT_MISSING_CODE",
+    "analysis_input_invalid_error",
     "analysis_invalid_payload_error",
     "analysis_invalid_payload_result",
     "analysis_snapshot_error",
@@ -218,4 +267,5 @@ __all__ = [
     "resolve_analysis_understanding_service",
     "validate_analysis_run_ownership",
     "validate_analysis_run_payload",
+    "validate_analysis_run_result_consistency",
 ]
