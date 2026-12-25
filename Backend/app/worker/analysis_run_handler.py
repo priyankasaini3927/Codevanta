@@ -1,21 +1,26 @@
-"""Defensive payload-validation boundary for the ``analysis_run`` handler.
+"""Defensive payload-validation and M3 ownership boundaries for ``analysis_run``.
 
 This module reuses the existing ``app.schemas.job.AnalysisRunPayload`` model as
 the single payload contract and converts invalid inputs into the documented safe
-terminal ``analysis_invalid_payload`` failure. It does not perform ownership or
-installation validation, snapshot retrieval, analysis execution, persistence,
-or any job lifecycle writes.
+terminal ``analysis_invalid_payload`` failure. Ownership authorization delegates
+to the existing M3 predicate without duplicating its checks. It does not perform
+installation lifecycle validation, snapshot retrieval, analysis execution,
+persistence, or any job lifecycle writes.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from pydantic import ValidationError
+from sqlalchemy.orm import Session
 
 from app.schemas.job import AnalysisRunPayload
 from app.worker.contracts import JobExecutionResult, JobFailureClass, JobOutcome
 from app.worker.errors import TerminalJobError
+from app.worker.repo_snapshot_ownership import (
+    validate_repo_snapshot_ownership_in_session,
+)
 
 ANALYSIS_INVALID_PAYLOAD_CODE = "analysis_invalid_payload"
 ANALYSIS_INVALID_PAYLOAD_MESSAGE = "Analysis run failed."
@@ -57,10 +62,38 @@ def validate_analysis_run_payload(payload: object) -> AnalysisRunPayload:
         raise analysis_invalid_payload_error() from None
 
 
+def validate_analysis_run_ownership(
+    *,
+    session_factory: Callable[[], Session],
+    payload: AnalysisRunPayload,
+) -> None:
+    """Validate M3 ownership for a validated analysis payload.
+
+    Evaluates the existing M3 ownership predicate against current database state
+    in one short-lived, read-only session. Denial propagates the established safe
+    terminal ``repo_snapshot_access_denied`` error unchanged. The payload is read
+    only and never mutated; installation lifecycle (M4) is not checked here.
+    """
+
+    session = session_factory()
+    try:
+        validate_repo_snapshot_ownership_in_session(
+            session,
+            repository_id=payload.repository_id,
+            user_id=payload.user_id,
+        )
+    finally:
+        try:
+            session.rollback()
+        finally:
+            session.close()
+
+
 __all__ = [
     "ANALYSIS_INVALID_PAYLOAD_CODE",
     "ANALYSIS_INVALID_PAYLOAD_MESSAGE",
     "analysis_invalid_payload_error",
     "analysis_invalid_payload_result",
+    "validate_analysis_run_ownership",
     "validate_analysis_run_payload",
 ]
