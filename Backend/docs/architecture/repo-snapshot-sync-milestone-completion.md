@@ -1,13 +1,14 @@
-﻿# Repo Snapshot Sync Milestone Completion (M6-M8)
+﻿# Repo Snapshot Sync Milestone Completion (M6-M8, M10)
 
 ## Status
 
-This record documents the evidence-backed completion assessment for Day 5 milestones **M6**, **M7**, and **M8** for `repo_snapshot_sync`.
+This record documents the evidence-backed completion assessment for Day 5 milestones **M6**, **M7**, **M8**, and **M10** for `repo_snapshot_sync`.
 
 - Scope: documentation-only completion record.
 - Implementation/tests/migrations: unchanged by this record.
-- Source of truth for contract scope: `Backend/docs/architecture/repo-snapshot-sync-handler-contract.md` (roadmap rows 6-8).
-- Runtime baseline inspected: HEAD `3db76e6 feat(worker): implement repository snapshot sync handler` (read-only verification only).
+- Source of truth for contract scope: `Backend/docs/architecture/repo-snapshot-sync-handler-contract.md` (roadmap rows 6-8, 10).
+- M6-M8 runtime baseline inspected: HEAD `3db76e6 feat(worker): implement repository snapshot sync handler` (read-only verification only).
+- M10 audit/regression baseline inspected: HEAD `1dda74a` (read-only verification only).
 
 ## M6 - Existing Retrieval Service Integration
 
@@ -102,6 +103,84 @@ cd D:\Codevanta\Backend; $env:PYTHONDONTWRITEBYTECODE='1'; & 'D:\Codevanta\.venv
 
 Result: `107 passed in 3.49s`.
 
+## M10 - Failure-Path Tests
+
+### Contract scope and acceptance criteria
+
+**Contract source:** `Backend/docs/architecture/repo-snapshot-sync-handler-contract.md` (roadmap row 10 / §10 table: M10; original task row 10).
+
+**M10 scope (authoritative):**
+- Terminal vs retryable failure classification.
+- Unexpected handler exceptions mapped to safe `handler_error`.
+- `execution_timeout` classification and retry/exhaustion behavior.
+- `job.lease_lost` fencing and prevention of stale-worker overwrites.
+- M3 ownership/eligibility denials (inaccessible repositories).
+- M4 deleted/suspended installation lifecycle denials (deleted repositories).
+- Retry budget and maximum-attempt exhaustion.
+- Provider failures.
+- Database availability failures.
+- Oversize and MySQL packet-too-large classification.
+
+**Acceptance criteria (evidence-backed):**
+- Existing tests prove terminal/retryable classification and persisted job outcomes for the covered failure paths.
+- Unexpected handler exceptions persist safe terminal `handler_error` (`Job execution failed.`) with no secret leakage.
+- Timeouts classify as retryable `execution_timeout` and follow retry/exhaustion budget behavior; abandonment is fenced.
+- Lease loss emits/logs lease-lost outcome and does not overwrite another worker's state or claim false success/failure.
+- M3/M4 denial paths remain terminal `repo_snapshot_access_denied` with no GitHub HTTP, no snapshot persistence, and no lifecycle/ownership mutation.
+- Retryable failures retry only while attempts remain and exhaust correctly at max-attempt boundaries; terminal failures exhaust as specified.
+- Provider failures, DB availability failures, and oversize/packet-too-large cases map to the existing safe classifications.
+
+### Evidence-backed conclusion
+
+**PASS (M10 audit).** Existing implementation and existing tests already satisfy M10 acceptance criteria. **M10 required no production or test-code changes.**
+
+### Failure-path coverage matrix
+
+| Failure category | Contract/behavior expectation | Existing test evidence (representative) | Evidence confirms |
+|---|---|---|---|
+| Terminal vs retryable classification | Typed terminal failures exhaust; retryable failures persist retryable state when budget remains | `tests/test_worker_runtime.py::test_retry_and_exhausted_outcomes`; `tests/test_worker_runtime.py::test_typed_worker_errors_classify_retryability`; `tests/test_repo_snapshot_sync_handler.py::test_runtime_failure_persistence_and_error_codes` | Persisted status/error code/outcome events and lease clearing |
+| Unexpected handler exception -> `handler_error` | Unexpected exception becomes safe terminal `handler_error` / `Job execution failed.`; no secret leakage | `tests/test_worker_runtime.py::test_unexpected_handler_exception_persists_safe_failure`; `tests/test_repo_snapshot_sync_handler.py::test_handler_rejects_unrecognized_error_class_without_wrapping`; `tests/test_repo_snapshot_sync_handler.py::test_unexpected_integrity_failure_propagates_for_runtime_handler_error`; `tests/test_repo_snapshot_sync_handler.py::test_corrupt_persisted_snapshot_is_not_repaired_or_overwritten` | Safe terminal persistence, no token leakage, no snapshot repair/overwrite |
+| `execution_timeout` | Timeout is retryable `execution_timeout`; bounded/best-effort; respects retry/exhaustion | `tests/test_worker_timeout.py` timeout classification/abandonment/fencing tests; `tests/test_worker_runtime.py::test_handler_timeout_persists_retryable_failure`; `tests/test_worker_timeout_mysql.py` fenced/exhaustion cases | Timeout code/message, timed-out outcome, abandonment event, no late overwrite, DB fencing |
+| `job.lease_lost` fencing | Lost/stolen lease cannot complete/fail/overwrite; no false success | `tests/test_worker_runtime.py::test_lease_lost_outcome_is_logged_and_does_not_overwrite_row`; completion/failure/recovery lease-fencing suites (`tests/test_worker_completion.py`, `tests/test_worker_failure.py`, `tests/test_worker_recovery.py`, `tests/test_worker_lease.py`) | Lease-lost event/logging, unchanged fenced row/state, conditional-update safety |
+| M3 ownership/eligibility denials | Terminal `repo_snapshot_access_denied`; no GitHub HTTP; no snapshot/lifecycle mutation | `tests/test_repo_snapshot_sync_handler.py::test_authorization_denials_are_terminal_without_github_http[...]`; `tests/test_repo_snapshot_sync_handler.py::test_access_revocation_between_runs_fails_closed`; `tests/test_repo_snapshot_ownership.py`; `tests/test_repo_snapshot_retrieval_split.py` | Terminal denial, no HTTP calls, no snapshot rows |
+| M4 deleted/suspended lifecycle denials | Terminal `repo_snapshot_access_denied`; no GitHub HTTP; no snapshot/lifecycle mutation | `tests/test_repo_snapshot_sync_handler.py::test_authorization_denials_are_terminal_without_github_http[deleted_installation/suspended_installation]`; `tests/test_repo_snapshot_installation_lifecycle.py`; `tests/test_repo_snapshot_retrieval_split.py` | Terminal denial, no HTTP calls, no snapshot rows, no lifecycle mutation |
+| Retry budget / exhaustion | Retryable uses budget; no retry past exhaustion; terminal exhausts | `tests/test_worker_runtime.py::test_retry_and_exhausted_outcomes`; `tests/test_repo_snapshot_sync_handler.py::test_runtime_retryable_exhaustion_policy`; `tests/test_worker_failure.py::test_failure_status_uses_persisted_attempt_budget` | Attempts/status transitions and exhausted outcomes |
+| Provider failures | Provider outages classified retryable; ref unavailable classified terminal per implemented path; config errors propagate to safe handler_error | `tests/test_repo_snapshot_sync_handler.py::test_provider_outages_are_retryable`; `tests/test_repo_snapshot_sync_handler.py::test_404_410_ref_commit_tree_is_terminal_ref_unavailable`; `tests/test_repo_snapshot_sync_handler.py::test_missing_or_invalid_default_branch_terminal_ref_unavailable`; `tests/test_repo_snapshot_sync_handler.py::test_configuration_error_propagates_to_runtime_handler_error`; `tests/test_repo_snapshot_ref_resolver.py` | Safe error codes/messages, no snapshot persistence on failure |
+| DB availability failures | Recoverable DB availability errors retryable (`repo_snapshot_store_unavailable`); persistence DB errors fenced | `tests/test_repo_snapshot_sync_handler.py::test_store_availability_failures_are_retryable`; `tests/test_worker_runtime.py::test_completion_persistence_operational_error_does_not_claim_success`; `tests/test_worker_runtime.py::test_failure_persistence_operational_error_does_not_retry_stale_lease` | Retryable classification and no false success/failure on persistence errors |
+| Oversize / MySQL packet-too-large | Oversize limits and MySQL error 1153 map to terminal `repo_snapshot_too_large` | `tests/test_repo_snapshot_sync_handler.py::test_persistence_limits_reject_with_terminal_too_large`; `tests/test_repo_snapshot_sync_handler.py::test_mysql_packet_too_large_1153_is_terminal`; `tests/test_repository_snapshot_persistence.py` | Terminal too-large result, no snapshot rows |
+
+### Regression evidence (fresh)
+
+Focused M10 regression command covered these 13 modules (read-only evidence recorded as provided):
+
+1. `tests/test_worker_runtime.py`
+2. `tests/test_repo_snapshot_sync_handler.py`
+3. `tests/test_worker_timeout.py`
+4. `tests/test_worker_failure.py`
+5. `tests/test_worker_completion.py`
+6. `tests/test_worker_recovery.py`
+7. `tests/test_worker_lease.py`
+8. `tests/test_repo_snapshot_ownership.py`
+9. `tests/test_repo_snapshot_installation_lifecycle.py`
+10. `tests/test_repo_snapshot_ref_resolver.py`
+11. `tests/test_repo_snapshot_retrieval_split.py`
+12. `tests/test_worker_logging.py`
+13. `tests/test_worker_bootstrap.py`
+
+Result: **808 passed in 9.01s** (0 failures).
+
+The existing tests above provide the required state-transition, event, retry, exhaustion, and lease-fencing assertions for the M10 failure-path scope (including persisted job status/attempt/error/lease-field checks, timeout/abandonment behavior, lease-lost non-overwrite assertions, and no false success/failure on persistence errors).
+
+### Remaining non-blocking findings (not M10 blockers)
+
+- **Runtime lease loss during failure-persistence path lacks a dedicated direct runtime assertion.** Existing coverage is symmetric (completion-path lease-loss runtime test plus failure/completion/recovery service fencing tests), so this is an optional hardening opportunity, not an M10 acceptance gap.
+- **Real-client commit/tree HTTP 404/410 classification mismatch remains a separately documented issue.** Contract text expects terminal `repo_snapshot_ref_unavailable` for resolved commit/tree 404/410; handler maps `GitHubResourceNotFoundError`, but the real GitHub client currently maps 404/410 to `GitHubResourceNotFoundError` only when `allow_missing=True` and commit/tree retrieval calls do not set that flag. This is outside M10 and requires a separate contract/implementation decision.
+- **Mid-flight GitHub access revocation semantics remain outside M10.** Post-Phase-1 revocation/deleted-on-GitHub behavior can be classified as retryable provider-unavailable in some paths; it is safe (no leak/mutation/partial persistence) but not an M10 contract closure item.
+
+### Explicit exclusion
+
+- **M11 real-MySQL integration breadth is excluded from M10.** M11 remains a separate opt-in MySQL integration milestone (`CODEVANTA_TEST_MYSQL_URL`-gated) and is not claimed complete by this M10 record.
+
 ## Separate Outstanding Findings (Not M8 Scope)
 
 The following findings remain unchanged and are **not** marked complete by M6/M7/M8:
@@ -120,4 +199,5 @@ The following findings remain unchanged and are **not** marked complete by M6/M7
 - M6: complete by existing M5 integration of P2 + P3 DB-free single-repository retrieval path (no separate M6 implementation required).
 - M7: PASS / no-code conclusion for ownership/eligibility inaccessibility denial paths covered by M3 + M5 Phase 1.
 - M8: PASS / no-code conclusion for deleted/suspended/missing installation lifecycle denial paths covered by M4 + M5 Phase 1.
+- M10: PASS / no-code conclusion. Existing implementation and tests satisfy failure-path acceptance criteria (terminal/retryable taxonomy, safe `handler_error`, `execution_timeout`, `job.lease_lost` fencing, M3/M4 denials, retry/exhaustion, provider/DB availability/oversize/packet-too-large failures). Fresh regression evidence: 808 passed in 9.01s across the 13 listed modules; no production or test-code changes required.
 - Outstanding findings listed above remain open and intentionally unchanged.
