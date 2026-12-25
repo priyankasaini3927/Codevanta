@@ -17,12 +17,22 @@ result atomically with job-level idempotency.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from typing import get_args
 
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from app.schemas.analysis import AnalysisRequest, RepositoryAnalysisResult
+from app.schemas.analysis import (
+    AnalysisIssue,
+    AnalysisIssueCode,
+    AnalysisRequest,
+    AnalysisSummary,
+    RepositoryAnalysisResult,
+    canonical_json,
+)
 from app.schemas.job import AnalysisRunPayload
 from app.schemas.repository_code import RepositoryCodeSnapshot
 from app.services import repository_snapshot_store
@@ -31,10 +41,13 @@ from app.services.analysis_persistence_service import (
     AnalysisPersistenceService,
     PersistedAnalysisRun,
 )
-from app.services.code_analysis_service import CodeAnalysisService
+from app.services.code_analysis_service import (
+    AnalysisExecutionError,
+    CodeAnalysisService,
+)
 from app.services.code_understanding_service import CodeUnderstandingService
 from app.worker.contracts import JobExecutionResult, JobFailureClass, JobOutcome
-from app.worker.errors import TerminalJobError
+from app.worker.errors import LeaseLostError, RetryableJobError, TerminalJobError
 from app.worker.repo_snapshot_ownership import (
     validate_repo_snapshot_ownership_in_session,
 )
@@ -48,6 +61,16 @@ ANALYSIS_INPUT_INVALID_CODE = "analysis_input_invalid"
 ANALYSIS_INPUT_INVALID_MESSAGE = "Analysis run failed."
 ANALYSIS_PERSISTENCE_FAILED_CODE = "analysis_persistence_failed"
 ANALYSIS_PERSISTENCE_MESSAGE = "Analysis results could not be persisted."
+ANALYSIS_FAILED_CODE = "analysis_failed"
+ANALYSIS_FAILED_MESSAGE = "Analysis run failed."
+
+# Only genuine analysis-engine issue codes can ever be written into a failed
+# ``analysis_runs.error_message``. Worker/prerequisite/runtime codes and
+# exception strings are never copied. ``analysis_persistence_failed`` is
+# excluded so a persistence error can never be recorded as an engine outcome.
+_SAFE_FAILED_ERROR_CODES = frozenset(get_args(AnalysisIssueCode)) - {
+    ANALYSIS_PERSISTENCE_FAILED_CODE,
+}
 
 
 def analysis_snapshot_error(code: str) -> TerminalJobError:
@@ -303,7 +326,174 @@ def persist_analysis_run_result(
         raise analysis_persistence_error() from None
 
 
+def analysis_failed_error() -> TerminalJobError:
+    """Return the safe terminal error for an analysis execution failure."""
+
+    return TerminalJobError(ANALYSIS_FAILED_MESSAGE, code=ANALYSIS_FAILED_CODE)
+
+
+def _safe_failed_error_code(value: object) -> str:
+    if isinstance(value, str) and value in _SAFE_FAILED_ERROR_CODES:
+        return value
+    return ANALYSIS_FAILED_CODE
+
+
+def analysis_failure_error_code(exc: Exception) -> str:
+    """Map an analysis-engine failure to a fixed, safe persisted error code.
+
+    Non-engine exceptions are never converted into engine failures: they
+    propagate unchanged so the worker runtime retains retry, terminal, and
+    lease-loss semantics.
+    """
+
+    if isinstance(exc, AnalysisExecutionError):
+        return _safe_failed_error_code(exc.analysis_code)
+    raise exc
+
+
+def _naive_utc() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _failed_result_for_payload(
+    payload: AnalysisRunPayload,
+    *,
+    error_code: str,
+    github_repo_id: int,
+    started_at: datetime,
+    completed_at: datetime,
+) -> RepositoryAnalysisResult:
+    """Build a strictly valid failed terminal result without rerunning analysis."""
+
+    digest = hashlib.sha256(
+        canonical_json(
+            [
+                "codevanta.analysis.failure.v1",
+                payload.repository_id,
+                payload.commit_sha,
+                error_code,
+            ]
+        ).encode("utf-8")
+    ).hexdigest()
+    return RepositoryAnalysisResult(
+        repository_id=payload.repository_id,
+        github_repo_id=github_repo_id,
+        commit_sha=payload.commit_sha,
+        input_digest=digest,
+        understanding_digest=digest,
+        outcome="failed",
+        findings=[],
+        summary=AnalysisSummary(
+            files_analyzed=0,
+            files_skipped=0,
+            files_errored=0,
+            raw_finding_count=0,
+            validated_finding_count=0,
+            analyzers=[],
+            provider_name="noop",
+        ),
+        issues=[AnalysisIssue(code="analysis_failed", message=ANALYSIS_FAILED_MESSAGE)],
+        error_message=error_code,
+        started_at=started_at,
+        completed_at=completed_at,
+    )
+
+
+def handle_analysis_failure(
+    *,
+    session_factory: Callable[[], Session],
+    payload: AnalysisRunPayload,
+    job_id: str,
+    failure: Exception | None = None,
+    result: RepositoryAnalysisResult | None = None,
+    github_repo_id: int = 1,
+    started_at: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> PersistedAnalysisRun:
+    """Construct and atomically persist a valid failed terminal analysis result.
+
+    Only an engine-produced failed ``RepositoryAnalysisResult`` or an
+    ``AnalysisExecutionError`` may create a failed ``AnalysisRun``. Worker
+    runtime errors (``RetryableJobError``, ``LeaseLostError``,
+    ``TerminalJobError``) and unknown exceptions propagate unchanged without
+    persistence, preserving runtime retry/no-transition semantics. Exactly one
+    of ``result`` or ``failure`` is required.
+
+    Reuses M8 identity validation and M9 idempotent persistence without
+    re-running repository retrieval, understanding, or analysis. Only fixed
+    ``AnalysisIssueCode`` values are ever stored in
+    ``analysis_runs.error_message``; no exception text, credential, or source
+    content enters the result. A persistence failure raises the safe
+    ``analysis_persistence_failed`` error from M9, distinct from an engine
+    ``analysis_failed`` outcome, and is never reported as successful failure
+    recording. ``github_repo_id`` only satisfies the in-memory result schema
+    (default 1 when unavailable) and is never persisted; digests are derived
+    solely from the validated payload identity.
+    """
+
+    # Propagate worker-runtime and unknown errors before any validation or DB
+    # work, even when an engine result was supplied alongside the exception.
+    if failure is not None and not isinstance(failure, AnalysisExecutionError):
+        raise failure
+    if (result is None) == (failure is None):
+        raise analysis_failed_error() from None
+
+    if not isinstance(payload, AnalysisRunPayload):
+        raise analysis_invalid_payload_error() from None
+    if (
+        not callable(session_factory)
+        or not isinstance(job_id, str)
+        or not job_id
+        or len(job_id) > 36
+        or type(github_repo_id) is not int
+        or github_repo_id < 1
+    ):
+        raise analysis_persistence_error() from None
+
+    now = clock() if clock is not None else _naive_utc()
+    if not isinstance(now, datetime) or now.tzinfo is not None:
+        raise analysis_failed_error() from None
+    start = started_at if started_at is not None else now
+    if not isinstance(start, datetime) or start.tzinfo is not None:
+        raise analysis_failed_error() from None
+
+    if result is not None:
+        validated = validate_analysis_run_result_consistency(
+            payload=payload, result=result
+        )
+        if validated.outcome != "failed":
+            raise analysis_failed_error() from None
+        failed_result = validated.model_copy(
+            update={
+                "findings": [],
+                "error_message": _safe_failed_error_code(validated.error_message),
+            }
+        )
+    else:
+        failed_result = _failed_result_for_payload(
+            payload,
+            error_code=analysis_failure_error_code(failure),
+            github_repo_id=github_repo_id,
+            started_at=start,
+            completed_at=now,
+        )
+
+    try:
+        return persist_analysis_run_result(
+            session_factory=session_factory,
+            payload=payload,
+            result=failed_result,
+            job_id=job_id,
+        )
+    except (TerminalJobError, RetryableJobError, LeaseLostError):
+        raise
+    except Exception:  # noqa: BLE001 - never leak persistence internals
+        raise analysis_persistence_error() from None
+
+
 __all__ = [
+    "ANALYSIS_FAILED_CODE",
+    "ANALYSIS_FAILED_MESSAGE",
     "ANALYSIS_INPUT_INVALID_CODE",
     "ANALYSIS_INPUT_INVALID_MESSAGE",
     "ANALYSIS_INVALID_PAYLOAD_CODE",
@@ -313,12 +503,15 @@ __all__ = [
     "ANALYSIS_SNAPSHOT_INVALID_CODE",
     "ANALYSIS_SNAPSHOT_MESSAGE",
     "ANALYSIS_SNAPSHOT_MISSING_CODE",
+    "analysis_failed_error",
+    "analysis_failure_error_code",
     "analysis_input_invalid_error",
     "analysis_invalid_payload_error",
     "analysis_invalid_payload_result",
     "analysis_persistence_error",
     "analysis_snapshot_error",
     "execute_analysis_run_engine",
+    "handle_analysis_failure",
     "load_analysis_run_snapshot",
     "persist_analysis_run_result",
     "resolve_analysis_understanding_service",
