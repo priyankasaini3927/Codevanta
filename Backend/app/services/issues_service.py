@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 from typing import Any
@@ -24,7 +23,6 @@ from app.schemas.issues import (
     IssuesDashboardSummary,
 )
 from app.services.github_api_client import GitHubApiClient
-
 
 _GITHUB_ISSUES_PARAMS = {
     "state": "all",
@@ -52,15 +50,11 @@ class IssuesService:
             total=len(findings) + len(github_issues),
             ai_findings=len(findings),
             github_issues=len(github_issues),
-            open_ai_findings=sum(
-                finding.status == "open" for finding in findings
-            ),
+            open_ai_findings=sum(finding.status == "open" for finding in findings),
             high_severity_findings=sum(
                 finding.severity == "high" for finding in findings
             ),
-            open_github_issues=sum(
-                issue.state == "open" for issue in github_issues
-            ),
+            open_github_issues=sum(issue.state == "open" for issue in github_issues),
             closed_github_issues=sum(
                 issue.state == "closed" for issue in github_issues
             ),
@@ -92,8 +86,7 @@ class IssuesService:
             )
             .join(
                 UserInstallationAccess,
-                UserInstallationAccess.installation_id
-                == GitHubInstallation.id,
+                UserInstallationAccess.installation_id == GitHubInstallation.id,
             )
             .where(
                 UserInstallationAccess.user_id == user.id,
@@ -144,8 +137,7 @@ class IssuesService:
             )
             .join(
                 UserInstallationAccess,
-                UserInstallationAccess.installation_id
-                == GitHubInstallation.id,
+                UserInstallationAccess.installation_id == GitHubInstallation.id,
             )
             .where(
                 UserInstallationAccess.user_id == user.id,
@@ -202,11 +194,7 @@ class IssuesService:
     def _split_full_name(full_name: str) -> tuple[str, str]:
         parts = full_name.split("/")
 
-        if (
-            len(parts) != 2
-            or not parts[0].strip()
-            or not parts[1].strip()
-        ):
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
             raise GitHubAppProviderError()
 
         return parts[0], parts[1]
@@ -229,8 +217,7 @@ class IssuesService:
             labels = [
                 label["name"]
                 for label in raw_labels
-                if isinstance(label, dict)
-                and isinstance(label.get("name"), str)
+                if isinstance(label, dict) and isinstance(label.get("name"), str)
             ]
 
             assignees = [
@@ -240,8 +227,7 @@ class IssuesService:
                     html_url=assignee.get("html_url"),
                 )
                 for assignee in raw_assignees
-                if isinstance(assignee, dict)
-                and isinstance(assignee.get("login"), str)
+                if isinstance(assignee, dict) and isinstance(assignee.get("login"), str)
             ]
 
             return GitHubIssueResponse(

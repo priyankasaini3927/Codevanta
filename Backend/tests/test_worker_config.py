@@ -1,6 +1,7 @@
 import pytest
-from app.core.config import Settings
 from pydantic import ValidationError
+
+from app.core.config import Settings
 
 
 def _settings(**overrides) -> Settings:
@@ -68,12 +69,18 @@ def test_worker_lease_must_be_greater_than_poll_interval() -> None:
     with pytest.raises(ValidationError) as exc:
         _settings(WORKER_POLL_INTERVAL_SECONDS=10, WORKER_LEASE_SECONDS=10)
 
-    assert "WORKER_LEASE_SECONDS must be greater than WORKER_POLL_INTERVAL_SECONDS" in str(exc.value)
+    assert (
+        "WORKER_LEASE_SECONDS must be greater than WORKER_POLL_INTERVAL_SECONDS"
+        in str(exc.value)
+    )
 
     with pytest.raises(ValidationError) as exc:
         _settings(WORKER_POLL_INTERVAL_SECONDS=10, WORKER_LEASE_SECONDS=9)
 
-    assert "WORKER_LEASE_SECONDS must be greater than WORKER_POLL_INTERVAL_SECONDS" in str(exc.value)
+    assert (
+        "WORKER_LEASE_SECONDS must be greater than WORKER_POLL_INTERVAL_SECONDS"
+        in str(exc.value)
+    )
 
 
 @pytest.mark.parametrize("value", [-1, 301])
@@ -81,7 +88,9 @@ def test_worker_shutdown_grace_boundaries(value: object) -> None:
     with pytest.raises(ValidationError) as exc:
         _settings(WORKER_SHUTDOWN_GRACE_SECONDS=value)
 
-    assert "WORKER_SHUTDOWN_GRACE_SECONDS must be between 0 and 300 seconds" in str(exc.value)
+    assert "WORKER_SHUTDOWN_GRACE_SECONDS must be between 0 and 300 seconds" in str(
+        exc.value
+    )
 
 
 @pytest.mark.parametrize("value", [0, 300])
@@ -124,7 +133,9 @@ def test_worker_id_accepts_valid_values(value: str) -> None:
     assert settings.WORKER_ID == value
 
 
-@pytest.mark.parametrize("value", ["worker 1", "worker/1", "worker@host", "worker\n1", "worker\t1"])
+@pytest.mark.parametrize(
+    "value", ["worker 1", "worker/1", "worker@host", "worker\n1", "worker\t1"]
+)
 def test_worker_id_rejects_invalid_characters(value: str) -> None:
     with pytest.raises(ValidationError) as exc:
         _settings(WORKER_ID=value)

@@ -1,4 +1,4 @@
-﻿"""Read-only discovery of eligible executable jobs.
+"""Read-only discovery of eligible executable jobs.
 
 This module selects pending executable jobs that are eligible for a future
 claim. It never claims jobs, never mutates job state, and never performs

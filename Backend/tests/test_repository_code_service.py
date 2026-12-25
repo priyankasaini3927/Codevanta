@@ -126,10 +126,14 @@ def code_context(code_db, code_settings):
 
 class FakeApiClient:
     def __init__(self, *, commit=None, tree=None, blobs=None):
-        self.commit = commit if commit is not None else {
-            "sha": COMMIT_SHA,
-            "commit": {"tree": {"sha": TREE_SHA}},
-        }
+        self.commit = (
+            commit
+            if commit is not None
+            else {
+                "sha": COMMIT_SHA,
+                "commit": {"tree": {"sha": TREE_SHA}},
+            }
+        )
         self.tree = tree if tree is not None else {"tree": [], "truncated": False}
         self.blobs = blobs or {}
         self.calls: list[tuple[int, str, dict | None, bool]] = []
@@ -159,7 +163,13 @@ class FakeApiClient:
         raise AssertionError(f"unexpected path: {path}")
 
 
-def blob(content: bytes, *, sha: str | None = None, size: int | None = None, encoding: str = "base64"):
+def blob(
+    content: bytes,
+    *,
+    sha: str | None = None,
+    size: int | None = None,
+    encoding: str = "base64",
+):
     payload = {
         "size": len(content) if size is None else size,
         "encoding": encoding,
@@ -201,16 +211,18 @@ def retrieve(
     file_filter=None,
 ):
     _, _, user, _, _, _ = code_context
-    return make_service(code_context, client, file_filter=file_filter).retrieve_repository_code(
-        user, 777, repository_id, sha
-    )
+    return make_service(
+        code_context, client, file_filter=file_filter
+    ).retrieve_repository_code(user, 777, repository_id, sha)
 
 
 def blob_calls(client):
     return [call for call in client.calls if "/git/blobs/" in call[1]]
 
 
-def test_successful_retrieval_returns_structured_commit_pinned_files(code_context) -> None:
+def test_successful_retrieval_returns_structured_commit_pinned_files(
+    code_context,
+) -> None:
     source = b"def add(a, b):\n    return a + b\n"
     stub = b"def add(a: int, b: int) -> int: ...\n"
     client = FakeApiClient(
@@ -291,7 +303,9 @@ def test_oversized_file_is_skipped_before_blob_request(code_context) -> None:
         },
     )
 
-    result = retrieve(code_context, client, file_filter=RepositoryFileFilterConfig(max_file_bytes=10))
+    result = retrieve(
+        code_context, client, file_filter=RepositoryFileFilterConfig(max_file_bytes=10)
+    )
 
     assert [item.file_path for item in result.files] == ["ok.py"]
     assert {item.file_path: item.reason for item in result.skipped_files} == {
@@ -330,7 +344,9 @@ def test_provider_wide_blob_failure_is_not_converted_to_file_skip(code_context) 
         retrieve(code_context, client)
 
 
-def test_blob_fetch_attempts_are_bounded_even_when_every_fetch_fails(code_context) -> None:
+def test_blob_fetch_attempts_are_bounded_even_when_every_fetch_fails(
+    code_context,
+) -> None:
     client = FakeApiClient(
         tree={
             "tree": [
@@ -347,7 +363,9 @@ def test_blob_fetch_attempts_are_bounded_even_when_every_fetch_fails(code_contex
         },
     )
 
-    result = retrieve(code_context, client, file_filter=RepositoryFileFilterConfig(max_files=1))
+    result = retrieve(
+        code_context, client, file_filter=RepositoryFileFilterConfig(max_files=1)
+    )
 
     assert result.files == []
     assert len(blob_calls(client)) == 1
@@ -453,7 +471,9 @@ def test_missing_truncated_field_fails_closed(code_context) -> None:
         retrieve(code_context, client)
 
 
-def test_non_utf8_binary_bad_encoding_and_control_characters_are_skipped(code_context) -> None:
+def test_non_utf8_binary_bad_encoding_and_control_characters_are_skipped(
+    code_context,
+) -> None:
     client = FakeApiClient(
         tree={
             "tree": [
@@ -550,7 +570,9 @@ def test_extension_without_language_mapping_is_rejected() -> None:
         )
 
 
-def test_non_canonical_repository_id_is_rejected_before_github_calls(code_context) -> None:
+def test_non_canonical_repository_id_is_rejected_before_github_calls(
+    code_context,
+) -> None:
     client = FakeApiClient()
 
     with pytest.raises(ValueError):
@@ -610,7 +632,9 @@ def test_repository_schemas_reject_coercion_and_invalid_values() -> None:
 
 
 def test_commit_sha_mismatch_is_rejected(code_context) -> None:
-    client = FakeApiClient(commit={"sha": "9" * 40, "commit": {"tree": {"sha": TREE_SHA}}})
+    client = FakeApiClient(
+        commit={"sha": "9" * 40, "commit": {"tree": {"sha": TREE_SHA}}}
+    )
 
     with pytest.raises(GitHubAppProviderError):
         retrieve(code_context, client)
@@ -634,7 +658,9 @@ def test_github_api_commit_and_tree_failures_propagate_safely(code_context) -> N
         retrieve(code_context, tree_client)
 
 
-def test_invalid_repository_access_is_rejected_before_github_calls(code_context) -> None:
+def test_invalid_repository_access_is_rejected_before_github_calls(
+    code_context,
+) -> None:
     _, _, _, outsider, _, _ = code_context
     client = FakeApiClient()
 
@@ -668,7 +694,9 @@ def test_file_limit_skips_remaining_files(code_context) -> None:
         blobs={BLOB_A: blob(b"a"), BLOB_B: blob(b"b")},
     )
 
-    result = retrieve(code_context, client, file_filter=RepositoryFileFilterConfig(max_files=1))
+    result = retrieve(
+        code_context, client, file_filter=RepositoryFileFilterConfig(max_files=1)
+    )
 
     assert [item.file_path for item in result.files] == ["first.py"]
     assert result.skipped_files == [

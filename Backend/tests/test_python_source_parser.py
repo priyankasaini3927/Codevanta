@@ -335,7 +335,9 @@ def test_unsupported_constructs_and_control_flow_do_not_crash() -> None:
         """
     )
 
-    assert any(item.kind == "import" or item.kind == "import_from" for item in module.imports)
+    assert any(
+        item.kind == "import" or item.kind == "import_from" for item in module.imports
+    )
     assert "data" in [item.name for item in module.module_definitions]
     assert "done" in [item.name for item in module.module_definitions]
     assert any(item.name == "matcher" for item in module.functions)
@@ -414,7 +416,9 @@ def test_expression_length_limit_never_truncates() -> None:
     assert caught.value.code == "expression_too_long"
 
 
-def test_expression_normalization_failure_is_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_expression_normalization_failure_is_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def fail(_node: object) -> str:
         raise RuntimeError("normalizer failed")
 
@@ -882,9 +886,7 @@ def test_property_accessors_require_an_established_property_base() -> None:
         """
     )
 
-    assert [item.method_kind for item in unknown_base.classes[0].methods] == [
-        "unknown"
-    ]
+    assert [item.method_kind for item in unknown_base.classes[0].methods] == ["unknown"]
     assert [item.method_kind for item in established.classes[0].methods] == [
         "property",
         "property",
@@ -1024,6 +1026,10 @@ def test_docstring_redaction_policy_keeps_prose(secret: str) -> None:
 
 
 def test_ordinary_docstring_prose_is_preserved() -> None:
-    module = parse_source('"""This is ordinary documentation with useful prose."""\nx=1')
+    module = parse_source(
+        '"""This is ordinary documentation with useful prose."""\nx=1'
+    )
 
-    assert module.module_docstring == "This is ordinary documentation with useful prose."
+    assert (
+        module.module_docstring == "This is ordinary documentation with useful prose."
+    )

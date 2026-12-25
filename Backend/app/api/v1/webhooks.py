@@ -37,7 +37,9 @@ async def get_github_webhook_body(request: Request) -> bytes:
     return b"".join(chunks)
 
 
-def get_webhook_service(request: Request, db: Session = Depends(get_db)) -> GitHubWebhookService:
+def get_webhook_service(
+    request: Request, db: Session = Depends(get_db)
+) -> GitHubWebhookService:
     settings: Settings = request.app.state.settings
     return GitHubWebhookService(db=db, settings=settings)
 

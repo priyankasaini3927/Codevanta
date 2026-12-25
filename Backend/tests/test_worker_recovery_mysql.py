@@ -132,9 +132,7 @@ def _seed_job(engine: Engine, job: Job) -> None:
         session.commit()
 
 
-def _row_state(
-    executor: Session | Connection, job_id: str
-) -> dict[str, object] | None:
+def _row_state(executor: Session | Connection, job_id: str) -> dict[str, object] | None:
     table = Job.__table__
     row = executor.execute(
         select(

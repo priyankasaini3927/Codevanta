@@ -38,21 +38,27 @@ class FakeApiClient:
         return self.response
 
 
-def _assert_terminal_ref_unavailable(exc_info: pytest.ExceptionInfo[BaseException]) -> None:
+def _assert_terminal_ref_unavailable(
+    exc_info: pytest.ExceptionInfo[BaseException],
+) -> None:
     err = exc_info.value
     assert isinstance(err, TerminalJobError)
     assert err.code == REPO_SNAPSHOT_REF_UNAVAILABLE_CODE
     assert err.message == REPO_SNAPSHOT_RESOLUTION_MESSAGE
 
 
-def _assert_retryable_provider_unavailable(exc_info: pytest.ExceptionInfo[BaseException]) -> None:
+def _assert_retryable_provider_unavailable(
+    exc_info: pytest.ExceptionInfo[BaseException],
+) -> None:
     err = exc_info.value
     assert isinstance(err, RetryableJobError)
     assert err.code == REPO_SNAPSHOT_PROVIDER_UNAVAILABLE_CODE
     assert err.message == REPO_SNAPSHOT_RESOLUTION_MESSAGE
 
 
-def _ref_payload(*, ref: str = "refs/heads/main", sha: str = SHA, obj_type: str = "commit"):
+def _ref_payload(
+    *, ref: str = "refs/heads/main", sha: str = SHA, obj_type: str = "commit"
+):
     return {"ref": ref, "object": {"sha": sha, "type": obj_type}}
 
 
@@ -117,7 +123,9 @@ def test_validate_git_branch_name_rejects_over_255_utf8_bytes() -> None:
         "trailing ",
     ],
 )
-def test_validate_git_branch_name_rejects_none_non_string_empty_whitespace_controls(name: object) -> None:
+def test_validate_git_branch_name_rejects_none_non_string_empty_whitespace_controls(
+    name: object,
+) -> None:
     with pytest.raises(InvalidRepositoryMetadataError):
         validate_git_branch_name(name)
 
@@ -180,7 +188,9 @@ def test_validate_git_branch_name_rejects_dot_and_lock_components(name: str) -> 
         "name@{1}",
     ],
 )
-def test_validate_git_branch_name_rejects_forbidden_chars_and_at_forms(name: str) -> None:
+def test_validate_git_branch_name_rejects_forbidden_chars_and_at_forms(
+    name: str,
+) -> None:
     with pytest.raises(InvalidRepositoryMetadataError):
         validate_git_branch_name(name)
 
@@ -296,8 +306,12 @@ def test_lone_surrogate_branch_is_terminal_without_http_call() -> None:
         assert client.calls == []
 
 
-@pytest.mark.parametrize("bad_name", [None, "", "octo", "octo/demo/extra", "octo/../demo", "bad owner/demo"])
-def test_invalid_repository_full_name_is_terminal_without_http_call(bad_name: object) -> None:
+@pytest.mark.parametrize(
+    "bad_name", [None, "", "octo", "octo/demo/extra", "octo/../demo", "bad owner/demo"]
+)
+def test_invalid_repository_full_name_is_terminal_without_http_call(
+    bad_name: object,
+) -> None:
     client = FakeApiClient(response=_ref_payload())
 
     with pytest.raises(TerminalJobError) as exc_info:
@@ -445,7 +459,9 @@ def test_provider_transient_error_maps_to_retryable_provider_unavailable() -> No
     _assert_retryable_provider_unavailable(exc_info)
 
 
-def test_configuration_error_is_not_classified_as_retryable_provider_unavailable() -> None:
+def test_configuration_error_is_not_classified_as_retryable_provider_unavailable() -> (
+    None
+):
     client = FakeApiClient(error=GitHubAppConfigurationError("bad config"))
 
     with pytest.raises(GitHubAppConfigurationError):

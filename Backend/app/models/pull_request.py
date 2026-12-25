@@ -1,9 +1,8 @@
-
 from sqlalchemy import (
-    String,
     BigInteger,
     DateTime,
     ForeignKey,
+    String,
     UniqueConstraint,
     func,
 )

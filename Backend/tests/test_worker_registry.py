@@ -2,6 +2,7 @@ from dataclasses import FrozenInstanceError
 from types import MappingProxyType
 
 import pytest
+
 from app.worker.contracts import JobExecutionContext, JobExecutionResult, JobHandler
 from app.worker.registry import HandlerRegistry, HandlerRegistryError
 
@@ -131,7 +132,9 @@ def test_rejects_unknown_job_type(job_type: str) -> None:
         registry.get_handler(job_type)
 
 
-@pytest.mark.parametrize("job_type", ["github_webhook_delivery", "github_installation_claim"])
+@pytest.mark.parametrize(
+    "job_type", ["github_webhook_delivery", "github_installation_claim"]
+)
 def test_rejects_marker_job_type(job_type: str) -> None:
     with pytest.raises(HandlerRegistryError):
         HandlerRegistry([_ConfigurableHandler(job_type)])
@@ -159,14 +162,24 @@ def test_rejects_duplicate_handler_type_registration() -> None:
 
 @pytest.mark.parametrize(
     "handler",
-    [None, object(), "handler", 123, b"handler", _RepoHandler, {"job_type": "analysis_run"}],
+    [
+        None,
+        object(),
+        "handler",
+        123,
+        b"handler",
+        _RepoHandler,
+        {"job_type": "analysis_run"},
+    ],
 )
 def test_rejects_invalid_handler_objects(handler: object) -> None:
     with pytest.raises(HandlerRegistryError):
         HandlerRegistry([handler])  # type: ignore[list-item]
 
 
-@pytest.mark.parametrize("handler", [_MissingRun(), _NonCallableRun(), _MissingJobType()])
+@pytest.mark.parametrize(
+    "handler", [_MissingRun(), _NonCallableRun(), _MissingJobType()]
+)
 def test_rejects_missing_or_non_callable_run(handler: object) -> None:
     with pytest.raises(HandlerRegistryError):
         HandlerRegistry([handler])  # type: ignore[list-item]

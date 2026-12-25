@@ -1,4 +1,3 @@
-
 """Thread-safe coordination for graceful worker shutdown.
 
 This module is database-free. It controls admission and tracks active worker
@@ -24,9 +23,7 @@ def _validate_grace_seconds(value: object) -> float:
     try:
         seconds = float(value)
     except (OverflowError, TypeError, ValueError):
-        raise ValueError(
-            "grace_seconds must be a finite non-negative number"
-        ) from None
+        raise ValueError("grace_seconds must be a finite non-negative number") from None
 
     if not math.isfinite(seconds) or seconds < 0:
         raise ValueError("grace_seconds must be a finite non-negative number")

@@ -97,12 +97,16 @@ def test_login_persists_hashed_state_and_encrypted_pkce_verifier(
     assert state.state_hash != raw_state
     assert state.pkce_verifier_encrypted is not None
     assert raw_state not in state.pkce_verifier_encrypted
-    verifier = decrypt_token(state.pkce_verifier_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY)
+    verifier = decrypt_token(
+        state.pkce_verifier_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY
+    )
     assert query["code_challenge_method"] == ["S256"]
     assert len(verifier) >= 43
-    expected_challenge = base64.urlsafe_b64encode(
-        hashlib.sha256(verifier.encode("ascii")).digest()
-    ).rstrip(b"=").decode("ascii")
+    expected_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
     assert query["code_challenge"] == [expected_challenge]
 
 
@@ -117,7 +121,9 @@ def test_state_rejects_invalid_expired_and_reused_values(
     expired = OAuthState(
         id="expired-state-id",
         state_hash=hash_token(expired_raw_state),
-        pkce_verifier_encrypted=encrypt_token("verifier", auth_settings.TOKEN_ENCRYPTION_KEY),
+        pkce_verifier_encrypted=encrypt_token(
+            "verifier", auth_settings.TOKEN_ENCRYPTION_KEY
+        ),
         expires_at=service._now() - timedelta(seconds=1),
     )
     auth_db.add(expired)
@@ -158,7 +164,12 @@ def test_token_exchange_and_identity_failures_are_safe(
 def test_successful_login_creates_then_updates_user_token_and_session(
     auth_db: Session, auth_settings: Settings
 ) -> None:
-    profile = {"id": 42, "login": "octo-user", "name": "Octo User", "avatar_url": "https://avatar"}
+    profile = {
+        "id": 42,
+        "login": "octo-user",
+        "name": "Octo User",
+        "avatar_url": "https://avatar",
+    }
 
     def successful_github(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/login/oauth/access_token":
@@ -181,11 +192,18 @@ def test_successful_login_creates_then_updates_user_token_and_session(
 
     assert user.github_user_id == 42
     assert raw_session
-    token = auth_db.scalar(select(GitHubOAuthToken).where(GitHubOAuthToken.user_id == user.id))
+    token = auth_db.scalar(
+        select(GitHubOAuthToken).where(GitHubOAuthToken.user_id == user.id)
+    )
     assert token is not None
     assert token.access_token_encrypted != "first-test-token"
-    assert decrypt_token(token.access_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY) == "first-test-token"
-    stored_session = auth_db.scalar(select(UserSession).where(UserSession.user_id == user.id))
+    assert (
+        decrypt_token(token.access_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY)
+        == "first-test-token"
+    )
+    stored_session = auth_db.scalar(
+        select(UserSession).where(UserSession.user_id == user.id)
+    )
     assert stored_session is not None
     assert stored_session.token_hash != raw_session
     assert service.validate_session(raw_session).id == user.id
@@ -204,7 +222,9 @@ def test_refresh_token_is_preserved_or_replaced_as_directed(
     service = make_service(auth_db, auth_settings)
     user = User(id="refresh-user", github_user_id=123, username="refresh-user")
     original_expiry = service._now() + timedelta(days=30)
-    original_refresh = encrypt_token("original-refresh", auth_settings.TOKEN_ENCRYPTION_KEY)
+    original_refresh = encrypt_token(
+        "original-refresh", auth_settings.TOKEN_ENCRYPTION_KEY
+    )
     auth_db.add(user)
     auth_db.add(
         GitHubOAuthToken(
@@ -223,7 +243,9 @@ def test_refresh_token_is_preserved_or_replaced_as_directed(
     identity = {"id": 123, "login": "refresh-user"}
     service._sync_user_and_token(identity, {"access_token": "replacement-access"})
     auth_db.commit()
-    stored = auth_db.scalar(select(GitHubOAuthToken).where(GitHubOAuthToken.user_id == user.id))
+    stored = auth_db.scalar(
+        select(GitHubOAuthToken).where(GitHubOAuthToken.user_id == user.id)
+    )
     assert stored is not None
     assert stored.refresh_token_encrypted == original_refresh
     assert stored.refresh_token_expires_at == original_expiry
@@ -236,9 +258,12 @@ def test_refresh_token_is_preserved_or_replaced_as_directed(
         },
     )
     auth_db.commit()
-    assert decrypt_token(
-        stored.refresh_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY
-    ) == "replacement-refresh-without-expiry"
+    assert (
+        decrypt_token(
+            stored.refresh_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY
+        )
+        == "replacement-refresh-without-expiry"
+    )
     assert stored.refresh_token_expires_at is None
 
     service._sync_user_and_token(
@@ -251,7 +276,12 @@ def test_refresh_token_is_preserved_or_replaced_as_directed(
     )
     auth_db.commit()
     assert stored.refresh_token_encrypted != original_refresh
-    assert decrypt_token(stored.refresh_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY) == "replacement-refresh"
+    assert (
+        decrypt_token(
+            stored.refresh_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY
+        )
+        == "replacement-refresh"
+    )
     assert stored.refresh_token_expires_at is not None
 
     second_user = User(id="no-refresh-user", github_user_id=124, username="no-refresh")
@@ -361,12 +391,14 @@ def test_login_persists_complete_rotatable_token_payload(
         select(GitHubOAuthToken).where(GitHubOAuthToken.user_id == user.id)
     )
     assert token is not None
-    assert decrypt_token(
-        token.access_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY
-    ) == "rotatable-access"
-    assert decrypt_token(
-        token.refresh_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY
-    ) == "rotatable-refresh"
+    assert (
+        decrypt_token(token.access_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY)
+        == "rotatable-access"
+    )
+    assert (
+        decrypt_token(token.refresh_token_encrypted, auth_settings.TOKEN_ENCRYPTION_KEY)
+        == "rotatable-refresh"
+    )
     assert token.expires_at is not None
     assert token.refresh_token_expires_at is not None
 
@@ -410,7 +442,11 @@ def test_login_persists_complete_rotatable_token_payload(
             "refresh_token": "refresh",
             "refresh_token_expires_in": 3600,
         },
-        {"access_token": "valid", "token_type": "bearer", "refresh_token_expires_in": 3600},
+        {
+            "access_token": "valid",
+            "token_type": "bearer",
+            "refresh_token_expires_in": 3600,
+        },
         {
             "access_token": "valid",
             "token_type": "bearer",
@@ -502,7 +538,9 @@ def test_session_activity_updates_only_after_configured_interval(
     commits: list[object] = []
 
     @event.listens_for(auth_db.bind, "before_cursor_execute")
-    def record_session_update(connection, cursor, statement, parameters, context, executemany):
+    def record_session_update(
+        connection, cursor, statement, parameters, context, executemany
+    ):
         if statement.lstrip().lower().startswith("update user_sessions"):
             updates.append(statement)
 
@@ -548,7 +586,9 @@ def test_callback_sets_secure_cookie_attributes(app, auth_settings: Settings) ->
     app.state.settings = auth_settings
     app.dependency_overrides[get_auth_service] = lambda: CallbackService()
     client = TestClient(app, follow_redirects=False)
-    response = client.get("/api/v1/auth/github/callback?code=test-code&state=test-state")
+    response = client.get(
+        "/api/v1/auth/github/callback?code=test-code&state=test-state"
+    )
 
     assert response.status_code == 302
     assert response.headers["location"] == "http://localhost:5173"
@@ -581,7 +621,9 @@ def test_callback_sets_secure_cookie_attributes(app, auth_settings: Settings) ->
     )
 
 
-def test_callback_rotates_csrf_token_for_each_new_session(app, auth_settings: Settings) -> None:
+def test_callback_rotates_csrf_token_for_each_new_session(
+    app, auth_settings: Settings
+) -> None:
     session_tokens = iter(("session-one", "session-two"))
 
     class CallbackService:
@@ -647,7 +689,9 @@ def test_production_callback_cookie_is_secure_and_httponly(app) -> None:
     assert "secure" in cookie
 
 
-def test_logout_requires_matching_csrf_double_submit_token(app, auth_settings: Settings) -> None:
+def test_logout_requires_matching_csrf_double_submit_token(
+    app, auth_settings: Settings
+) -> None:
     class LogoutService:
         settings = auth_settings
         logged_out_token: str | None = None

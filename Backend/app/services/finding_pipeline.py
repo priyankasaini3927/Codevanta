@@ -6,9 +6,10 @@ import hashlib
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Iterable, Literal
+from typing import Literal
 
 from app.core.analysis_config import AnalysisLimits
 from app.schemas.analysis import (
@@ -17,6 +18,7 @@ from app.schemas.analysis import (
     AnalysisIssueCode,
     AnalysisOutcome,
     AnalysisSeverity,
+    AnalysisSummary,
     BoundedAnalysisInput,
     BoundedSourceFile,
     Confidence,
@@ -24,7 +26,6 @@ from app.schemas.analysis import (
     ProviderSeverity,
     RawFinding,
     RepositoryAnalysisResult,
-    AnalysisSummary,
     ToolStatus,
     ValidatedFinding,
     canonical_json,
@@ -231,9 +232,7 @@ def _scan_unquoted(text: str, start: int) -> int:
     return index
 
 
-def _find_assignment_value_start(
-    text: str, end: int
-) -> tuple[int | None, bool, bool]:
+def _find_assignment_value_start(text: str, end: int) -> tuple[int | None, bool, bool]:
     """Return (value_start, colon_separator, quoted_key) for a secret identifier."""
 
     length = len(text)
@@ -262,7 +261,9 @@ def _find_assignment_value_start(
     return None, False, False
 
 
-def _assignment_value_end(text: str, cursor: int, *, colon_separator: bool) -> int | None:
+def _assignment_value_end(
+    text: str, cursor: int, *, colon_separator: bool
+) -> int | None:
     """Return the end index of a bounded assignment value, or None for prose."""
 
     if cursor >= len(text):
@@ -296,8 +297,8 @@ def _redact_assignments(text: str) -> str:
                 end += 1
             identifier = text[index:end]
             if _is_secret_identifier(identifier):
-                value_start, colon_separator, _quoted_key = _find_assignment_value_start(
-                    text, end
+                value_start, colon_separator, _quoted_key = (
+                    _find_assignment_value_start(text, end)
                 )
                 if value_start is not None:
                     value_end = _assignment_value_end(
@@ -317,7 +318,9 @@ def _redact_assignments(text: str) -> str:
     return "".join(output)
 
 
-def issue(code: AnalysisIssueCode, message: str, source: str = "system") -> AnalysisIssue:
+def issue(
+    code: AnalysisIssueCode, message: str, source: str = "system"
+) -> AnalysisIssue:
     """Create a safe generic analysis issue."""
 
     return AnalysisIssue(code=code, message=message, source=source)  # type: ignore[arg-type]
@@ -381,7 +384,9 @@ def compute_fingerprint(
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
-def _symbol_candidates(bound_file: BoundedSourceFile, line: int) -> list[tuple[int, str, str, str]]:
+def _symbol_candidates(
+    bound_file: BoundedSourceFile, line: int
+) -> list[tuple[int, str, str, str]]:
     """Return (span, qualified_name, kind, key) candidates covering a line."""
 
     module = bound_file.understanding.module
@@ -398,7 +403,9 @@ def _symbol_candidates(bound_file: BoundedSourceFile, line: int) -> list[tuple[i
             )
         )
     for class_item in module.classes:
-        raw.append((class_item.qualified_name, "class", class_item.line, class_item.end_line))
+        raw.append(
+            (class_item.qualified_name, "class", class_item.line, class_item.end_line)
+        )
         for method in class_item.methods:
             raw.append(
                 (
@@ -580,9 +587,9 @@ def _validate_candidate(
 def _assign_location_keys(prepared: list[_PreparedFinding]) -> list[ValidatedFinding]:
     """Resolve ordered ordinals, then construct fully validated findings."""
 
-    groups: dict[
-        tuple[str, str, str, AnalysisCategory, str, str], list[int]
-    ] = defaultdict(list)
+    groups: dict[tuple[str, str, str, AnalysisCategory, str, str], list[int]] = (
+        defaultdict(list)
+    )
     for index, candidate in enumerate(prepared):
         groups[
             (
@@ -609,7 +616,9 @@ def _assign_location_keys(prepared: list[_PreparedFinding]) -> list[ValidatedFin
         ordinal_by_line: dict[int, int] = {}
         if location_type != "symbol":
             lines = sorted({prepared[index].line_number or 0 for index in indexes})
-            ordinal_by_line = {line_number: ordinal for ordinal, line_number in enumerate(lines, 1)}
+            ordinal_by_line = {
+                line_number: ordinal for ordinal, line_number in enumerate(lines, 1)
+            }
         for index in indexes:
             candidate = prepared[index]
             if candidate.location_type == "symbol":
@@ -722,7 +731,10 @@ def process_findings(
             issue("duplicate_merged", "One or more duplicate findings were merged.")
         )
 
-    if any("critical AI severity downgraded to high" in item.validation_notes for item in deduplicated):
+    if any(
+        "critical AI severity downgraded to high" in item.validation_notes
+        for item in deduplicated
+    ):
         issues.append(
             issue("severity_normalized", "An AI severity was normalized by policy.")
         )

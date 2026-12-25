@@ -28,7 +28,9 @@ from app.worker.lease_predicates import build_live_lease_predicate
 _TABLE = Job.__table__
 
 
-def _validated_request(request: ValidatedCompletionRequest) -> ValidatedCompletionRequest:
+def _validated_request(
+    request: ValidatedCompletionRequest,
+) -> ValidatedCompletionRequest:
     """Re-run shared validators so a forged DTO cannot bypass validation."""
     if not isinstance(request, ValidatedCompletionRequest):
         raise TypeError("request must be a ValidatedCompletionRequest")

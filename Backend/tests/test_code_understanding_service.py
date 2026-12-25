@@ -276,7 +276,10 @@ def test_repository_symbol_limit_skips_the_offending_file() -> None:
     assert result.files[0].issue is not None
     assert result.files[0].issue.code == "symbol_limit_exceeded"
     assert result.symbols == []
-    assert result.parsed_file_count + result.skipped_file_count + result.error_file_count == 1
+    assert (
+        result.parsed_file_count + result.skipped_file_count + result.error_file_count
+        == 1
+    )
 
 
 def test_output_schema_rejects_inconsistent_counts() -> None:
@@ -457,7 +460,9 @@ def test_output_schema_rejects_mismatched_file_metadata(
     field: str, value: object
 ) -> None:
     snapshot = make_snapshot([make_source_file("pkg/a.py", "x = 1")])
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    )
     payload["files"][0][field] = value
 
     with pytest.raises(ValidationError):
@@ -476,7 +481,9 @@ def test_output_schema_rejects_file_path_metadata_mismatch(
     field: str, value: object
 ) -> None:
     snapshot = make_snapshot([make_source_file("pkg/a.py", "x = 1")])
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    )
     payload["files"][0][field] = value
 
     with pytest.raises(ValidationError):
@@ -485,7 +492,9 @@ def test_output_schema_rejects_file_path_metadata_mismatch(
 
 def test_output_schema_rejects_duplicate_file_paths() -> None:
     snapshot = make_snapshot([make_source_file("pkg/a.py", "x = 1")])
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    )
     payload["files"].append(dict(payload["files"][0]))
 
     with pytest.raises(ValidationError, match="unique"):
@@ -493,10 +502,10 @@ def test_output_schema_rejects_duplicate_file_paths() -> None:
 
 
 def test_output_schema_rejects_unknown_symbol_file_reference() -> None:
-    snapshot = make_snapshot(
-        [make_source_file("pkg/a.py", "def target(): pass")]
+    snapshot = make_snapshot([make_source_file("pkg/a.py", "def target(): pass")])
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
     )
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
     payload["symbols"][0]["file_path"] = "pkg/unknown.py"
 
     with pytest.raises(ValidationError, match="unknown file"):
@@ -504,10 +513,10 @@ def test_output_schema_rejects_unknown_symbol_file_reference() -> None:
 
 
 def test_output_schema_rejects_symbol_index_that_does_not_reconcile() -> None:
-    snapshot = make_snapshot(
-        [make_source_file("pkg/a.py", "def target(): pass")]
+    snapshot = make_snapshot([make_source_file("pkg/a.py", "def target(): pass")])
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
     )
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
     payload["symbols"].append(
         {
             "qualified_name": "ghost",
@@ -522,10 +531,10 @@ def test_output_schema_rejects_symbol_index_that_does_not_reconcile() -> None:
 
 
 def test_output_schema_bounds_symbol_qualified_names() -> None:
-    snapshot = make_snapshot(
-        [make_source_file("pkg/a.py", "def target(): pass")]
+    snapshot = make_snapshot([make_source_file("pkg/a.py", "def target(): pass")])
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
     )
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
     payload["symbols"][0]["qualified_name"] = "q" * (
         MAX_SYMBOL_QUALIFIED_NAME_LENGTH + 1
     )
@@ -538,7 +547,9 @@ def test_output_schema_rejects_inconsistent_skipped_file_provenance() -> None:
     snapshot = make_snapshot(
         [make_source_file("pkg/a.py", "x = 1", language="Markdown")]
     )
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    )
     payload["skipped_files"][0]["source"] = "day5_retrieval"
 
     with pytest.raises(ValidationError, match="Day 5"):
@@ -550,7 +561,9 @@ def test_output_schema_rejects_inconsistent_day5_issue_code() -> None:
         [make_source_file("pkg/a.py", "x = 1")],
         skipped_paths=("pkg/missing.py",),
     )
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    )
     payload["skipped_files"][0]["issue"]["code"] = "unsupported_language"
 
     with pytest.raises(ValidationError, match="provenance"):
@@ -602,13 +615,15 @@ def test_line_counts_are_canonical_and_match_parsed_module(
 
 
 def test_output_schema_rejects_file_module_line_count_mismatch() -> None:
-    snapshot = make_snapshot(
-        [make_source_file("pkg/a.py", "def f():\n    return 1")]
+    snapshot = make_snapshot([make_source_file("pkg/a.py", "def f():\n    return 1")])
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
     )
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
     payload["files"][0]["line_count"] += 1
 
-    with pytest.raises(ValidationError, match="line_count does not match parsed module"):
+    with pytest.raises(
+        ValidationError, match="line_count does not match parsed module"
+    ):
         RepositoryCodeUnderstanding.model_validate(payload)
 
 
@@ -630,7 +645,9 @@ def test_output_schema_rejects_error_issue_code_on_skipped_file() -> None:
     snapshot = make_snapshot(
         [make_source_file("pkg/a.md", "x = 1", language="Markdown")]
     )
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    )
     error_message = payload["files"][0]["issue"]["message"]
     payload["files"][0]["issue"]["code"] = "invalid_syntax"
     payload["skipped_files"][0]["issue"]["code"] = "invalid_syntax"
@@ -670,7 +687,9 @@ def test_output_schema_rejects_reordered_files() -> None:
             make_source_file("pkg/a.py", "def a(): pass"),
         ]
     )
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    )
     payload["files"].reverse()
 
     with pytest.raises(ValidationError, match="files must be sorted by file_path"):
@@ -681,7 +700,9 @@ def test_output_schema_rejects_reordered_symbols() -> None:
     snapshot = make_snapshot(
         [make_source_file("pkg/a.py", "def a(): pass\ndef b(): pass")]
     )
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    )
     assert len(payload["symbols"]) == 2
     payload["symbols"].reverse()
 
@@ -696,7 +717,9 @@ def test_output_schema_rejects_reordered_skipped_files() -> None:
             make_source_file("pkg/b.md", "y", language="Markdown"),
         ]
     )
-    payload = CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    payload = (
+        CodeUnderstandingService().understand_repository_code(snapshot).model_dump()
+    )
     assert len(payload["skipped_files"]) == 2
     payload["skipped_files"].reverse()
 

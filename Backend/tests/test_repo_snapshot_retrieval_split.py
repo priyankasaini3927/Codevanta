@@ -142,10 +142,14 @@ def _seed(session_factory: sessionmaker[Session]) -> None:
 
 class FakeApiClient:
     def __init__(self, *, commit=None, tree=None, blobs=None):
-        self.commit = commit if commit is not None else {
-            "sha": COMMIT_SHA,
-            "commit": {"tree": {"sha": TREE_SHA}},
-        }
+        self.commit = (
+            commit
+            if commit is not None
+            else {
+                "sha": COMMIT_SHA,
+                "commit": {"tree": {"sha": TREE_SHA}},
+            }
+        )
         self.tree = tree if tree is not None else {"tree": [], "truncated": False}
         self.blobs = blobs or {}
         self.calls: list[tuple[int, str, dict | None, bool]] = []
@@ -192,7 +196,11 @@ def _tree_entry(path: str, sha: str, size: int, **overrides) -> dict[str, Any]:
     return entry
 
 
-def _context(session_factory: sessionmaker[Session], user_id: str = USER_ID, repository_id: str = REPO_ID):
+def _context(
+    session_factory: sessionmaker[Session],
+    user_id: str = USER_ID,
+    repository_id: str = REPO_ID,
+):
     return capture_repository_retrieval_context(
         session_factory=session_factory,
         repository_id=repository_id,
@@ -288,7 +296,9 @@ def test_context_identity_validation(overrides: dict[str, Any]) -> None:
         RepositoryRetrievalContext(**values)
 
 
-@pytest.mark.parametrize("branch", [None, "", "refs/heads/main", "bad name", "feature.LOCK"])
+@pytest.mark.parametrize(
+    "branch", [None, "", "refs/heads/main", "bad name", "feature.LOCK"]
+)
 def test_default_branch_is_deferred_to_p2(branch: str | None) -> None:
     context = RepositoryRetrievalContext(
         installation_api_id=INSTALLATION_API_ID,
@@ -311,7 +321,9 @@ def test_phase1_order_m3_then_m4_then_capture(
     events: list[str] = []
 
     real_m3 = repo_snapshot_context.validate_repo_snapshot_ownership_in_session
-    real_m4 = repo_snapshot_context.validate_repo_snapshot_installation_lifecycle_in_session
+    real_m4 = (
+        repo_snapshot_context.validate_repo_snapshot_installation_lifecycle_in_session
+    )
 
     def _m3(session, **kwargs):
         events.append("m3")
@@ -325,9 +337,13 @@ def test_phase1_order_m3_then_m4_then_capture(
         if "default_branch" in statement:
             events.append("capture")
 
-    monkeypatch.setattr(repo_snapshot_context, "validate_repo_snapshot_ownership_in_session", _m3)
     monkeypatch.setattr(
-        repo_snapshot_context, "validate_repo_snapshot_installation_lifecycle_in_session", _m4
+        repo_snapshot_context, "validate_repo_snapshot_ownership_in_session", _m3
+    )
+    monkeypatch.setattr(
+        repo_snapshot_context,
+        "validate_repo_snapshot_installation_lifecycle_in_session",
+        _m4,
     )
     event.listen(engine, "before_cursor_execute", _capture_sql)
     try:
@@ -678,7 +694,10 @@ def test_file_metadata_and_filtering_behavior_unchanged(
     )
 
     assert db_free_snapshot == orm_snapshot
-    assert [(f.file_path, f.detected_language, f.directory_hierarchy) for f in db_free_snapshot.files] == [
+    assert [
+        (f.file_path, f.detected_language, f.directory_hierarchy)
+        for f in db_free_snapshot.files
+    ] == [
         ("pkg/app.py", "CustomPython", ["pkg"]),
         ("typing/app.pyi", "CustomStub", ["typing"]),
     ]
@@ -705,7 +724,9 @@ def test_provider_errors_and_missing_blob_behavior_unchanged(
 
     with pytest.raises(TypeError):
         RepositoryCodeService.retrieve_repository_code_for_context(
-            object(), COMMIT_SHA, api_client=_make_client()  # type: ignore[arg-type]
+            object(),
+            COMMIT_SHA,
+            api_client=_make_client(),  # type: ignore[arg-type]
         )
 
     default_tree = {
@@ -756,7 +777,10 @@ def test_snapshot_satisfies_strict_existing_schema(
     )
 
     assert isinstance(snapshot, RepositoryCodeSnapshot)
-    assert RepositoryCodeSnapshot.model_validate(snapshot.model_dump(mode="json")) == snapshot
+    assert (
+        RepositoryCodeSnapshot.model_validate(snapshot.model_dump(mode="json"))
+        == snapshot
+    )
     assert snapshot.model_config["extra"] == "forbid"
     assert snapshot.model_config["strict"] is True
     with pytest.raises(ValidationError):

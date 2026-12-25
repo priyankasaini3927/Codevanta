@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Self
+
 import pytest
+
 from tests.mysql_test_support import (
     MYSQL_TEST_URL_ENV,
     mysql_scratch_url,
@@ -42,7 +45,7 @@ class _FakeConnection:
         self.commit_count = 0
         self.invalidate_count = 0
 
-    def __enter__(self) -> _FakeConnection:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:

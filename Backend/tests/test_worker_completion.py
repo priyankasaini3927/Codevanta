@@ -115,11 +115,7 @@ def _make_job(
         id=job_id,
         job_kind=job_kind,
         job_type=job_type,
-        payload=(
-            {}
-            if job_kind == JOB_KIND_MARKER
-            else _payload_for(job_type)
-        ),
+        payload=({} if job_kind == JOB_KIND_MARKER else _payload_for(job_type)),
         status=status,
         attempts=attempts,
         max_attempts=max_attempts,
@@ -157,31 +153,35 @@ def _complete(db: Session, **overrides: object) -> datetime:
 def _row_state(db: Session, job_id: str) -> dict[str, object] | None:
     table = Job.__table__
     with db.no_autoflush:
-        row = db.connection().execute(
-            select(
-                table.c.id,
-                table.c.job_kind,
-                table.c.job_type,
-                table.c.payload,
-                table.c.status,
-                table.c.attempts,
-                table.c.max_attempts,
-                table.c.available_at,
-                table.c.locked_at,
-                table.c.locked_by,
-                table.c.lease_token,
-                table.c.lease_expires_at,
-                table.c.started_at,
-                table.c.worker_heartbeat_at,
-                table.c.completed_at,
-                table.c.last_error,
-                table.c.error_code,
-                table.c.correlation_id,
-                table.c.idempotency_key,
-                table.c.created_at,
-                table.c.updated_at,
-            ).where(table.c.id == job_id)
-        ).one_or_none()
+        row = (
+            db.connection()
+            .execute(
+                select(
+                    table.c.id,
+                    table.c.job_kind,
+                    table.c.job_type,
+                    table.c.payload,
+                    table.c.status,
+                    table.c.attempts,
+                    table.c.max_attempts,
+                    table.c.available_at,
+                    table.c.locked_at,
+                    table.c.locked_by,
+                    table.c.lease_token,
+                    table.c.lease_expires_at,
+                    table.c.started_at,
+                    table.c.worker_heartbeat_at,
+                    table.c.completed_at,
+                    table.c.last_error,
+                    table.c.error_code,
+                    table.c.correlation_id,
+                    table.c.idempotency_key,
+                    table.c.created_at,
+                    table.c.updated_at,
+                ).where(table.c.id == job_id)
+            )
+            .one_or_none()
+        )
     return dict(row._mapping) if row is not None else None
 
 
@@ -216,7 +216,9 @@ def test_completion_uses_supplied_now_not_a_database_clock(db: Session) -> None:
     supplied_now = datetime(2026, 2, 3, 4, 5, 6)
     _seed(
         db,
-        _make_job(job_id=job_id, lease_expires_at=supplied_now + timedelta(seconds=300)),
+        _make_job(
+            job_id=job_id, lease_expires_at=supplied_now + timedelta(seconds=300)
+        ),
     )
     request = _request(now=supplied_now)
 
@@ -463,7 +465,10 @@ def _forged_request(**overrides: object) -> ValidatedCompletionRequest:
     [
         (object(), "request must be a ValidatedCompletionRequest"),
         (_forged_request(lease_token="not-a-uuid"), "canonical UUID"),
-        (_forged_request(now=NOW.replace(tzinfo=None, microsecond=1)), "second precision"),
+        (
+            _forged_request(now=NOW.replace(tzinfo=None, microsecond=1)),
+            "second precision",
+        ),
         (_forged_request(now="2026-01-01T12:00:00"), "now must be a datetime"),
         (
             _forged_request(job_type="github_webhook_delivery"),

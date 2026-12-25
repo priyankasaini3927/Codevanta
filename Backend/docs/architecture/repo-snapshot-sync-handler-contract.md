@@ -252,12 +252,14 @@ metadata — no `User`, `Repository`, `GitHubInstallation`, or any ORM instance*
 ```python
 @dataclass(frozen=True, slots=True)
 class RepositoryRetrievalContext:
-    installation_api_id: int      # GitHubInstallation.installation_id (BigInteger)
-    repository_id: str            # canonical lowercase UUID (Repository.id)
-    github_repo_id: int           # Repository.github_repo_id (> 0)
-    repository_name: str          # Repository.name
-    repository_full_name: str     # Repository.full_name
-    default_branch: str | None    # Repository.default_branch; must validate non-None before ref call
+    installation_api_id: int  # GitHubInstallation.installation_id (BigInteger)
+    repository_id: str  # canonical lowercase UUID (Repository.id)
+    github_repo_id: int  # Repository.github_repo_id (> 0)
+    repository_name: str  # Repository.name
+    repository_full_name: str  # Repository.full_name
+    default_branch: (
+        str | None
+    )  # Repository.default_branch; must validate non-None before ref call
 ```
 
 Minimum metadata justification:

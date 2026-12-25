@@ -90,7 +90,9 @@ class ValidatedHeartbeatRequest:
             "now",
             _validate_second_precision_utc_datetime(self.now, name="now"),
         )
-        object.__setattr__(self, "lease_seconds", _validate_lease_seconds(self.lease_seconds))
+        object.__setattr__(
+            self, "lease_seconds", _validate_lease_seconds(self.lease_seconds)
+        )
 
 
 @dataclass(frozen=True, slots=True)

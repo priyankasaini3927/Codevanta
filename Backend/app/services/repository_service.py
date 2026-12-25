@@ -41,10 +41,14 @@ class RepositoryService:
         self.db = db
         self.settings = settings
         self.api_client = api_client or GitHubApiClient(settings)
-        self.installation_service = installation_service or InstallationService(db, settings)
+        self.installation_service = installation_service or InstallationService(
+            db, settings
+        )
 
     def list_repositories(self, user: User, installation_id: int) -> list[Repository]:
-        installation = self.installation_service.get_installation_for_user(user, installation_id)
+        installation = self.installation_service.get_installation_for_user(
+            user, installation_id
+        )
         return list(
             self.db.scalars(
                 select(Repository)
@@ -53,9 +57,13 @@ class RepositoryService:
             ).all()
         )
 
-    def sync_repositories(self, user: User, installation_id: int) -> RepositorySyncSummary:
+    def sync_repositories(
+        self, user: User, installation_id: int
+    ) -> RepositorySyncSummary:
         # Phase A — ownership, fetch, validate. No database writes.
-        installation = self.installation_service.get_installation_for_user(user, installation_id)
+        installation = self.installation_service.get_installation_for_user(
+            user, installation_id
+        )
         raw_items = self.api_client.get_paginated_list(
             installation.installation_id,
             _INSTALLATION_REPOS_PATH,
@@ -131,7 +139,9 @@ class RepositoryService:
             current = existing_for_installation.get(github_repo_id)
             if current is None:
                 current = self.db.scalar(
-                    select(Repository).where(Repository.github_repo_id == github_repo_id)
+                    select(Repository).where(
+                        Repository.github_repo_id == github_repo_id
+                    )
                 )
             if current is None:
                 self.db.add(

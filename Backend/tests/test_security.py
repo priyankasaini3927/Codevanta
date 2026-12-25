@@ -74,7 +74,9 @@ def test_csrf_token_rejects_invalid_signature_or_other_session() -> None:
     key = Fernet.generate_key().decode("utf-8")
     token = generate_csrf_token("session-one", key)
     version, nonce, signature = token.split(".")
-    tampered = f"{version}.{nonce}.{('0' if signature[0] != '0' else '1')}{signature[1:]}"
+    tampered = (
+        f"{version}.{nonce}.{('0' if signature[0] != '0' else '1')}{signature[1:]}"
+    )
 
     assert not verify_csrf_token(tampered, "session-one", key)
     assert not verify_csrf_token(token, "session-two", key)

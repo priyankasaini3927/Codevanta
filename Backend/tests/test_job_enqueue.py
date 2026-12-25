@@ -8,6 +8,11 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import create_engine, event, func, inspect, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
 from app.core.exceptions import (
     JobEnqueueValidationError,
     JobIdempotencyConflictError,
@@ -25,10 +30,6 @@ from app.core.job_lifecycle import (
 from app.models.job import Job
 from app.services import job_enqueue_service
 from app.services.job_enqueue_service import enqueue_executable_job
-from sqlalchemy import create_engine, event, func, inspect, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 REPO_ID = "11111111-1111-4111-8111-111111111111"
 OTHER_REPO_ID = "22222222-2222-4222-8222-222222222222"

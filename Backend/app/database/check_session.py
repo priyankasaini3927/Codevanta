@@ -1,4 +1,3 @@
-
 from sqlalchemy import text
 
 from app.database.session import SessionLocal

@@ -18,9 +18,10 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from app.core.job_lifecycle import MAX_ATTEMPTS
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError, OperationalError
+
+from app.core.job_lifecycle import MAX_ATTEMPTS
 from tests.mysql_test_support import (
     assert_alembic_ok,
     create_scratch_engine,
@@ -37,7 +38,7 @@ EXPAND = "c1f2a3b4d5e6"  # add job lifecycle foundation fields
 CONTRACT = "d2e3f4a5b6c7"  # drop job_kind temporary default
 ATTEMPT_CHECK = "e5f6a7b8c9d0"  # add job attempt-budget CHECK
 COLLATION = "f6a7b8c9d0e1"  # binary collation for keys/state columns
-HEAD = COLLATION
+HEAD = "9c432d0069fc"
 MIGRATION_DB_PREFIX = "codevanta_migration_test_"
 
 

@@ -3,6 +3,7 @@
 Used by repository sync and webhook lifecycle handlers so both paths enforce
 the same field bounds and HTTPS URL rules before any database mutation.
 """
+
 import ipaddress
 import re
 from typing import Any
@@ -99,8 +100,7 @@ def is_valid_repository_html_url(html_url: object) -> bool:
     # Permit exactly one trailing DNS dot (FQDN notation).
     if hostname.endswith(".."):
         return False
-    if hostname.endswith("."):
-        hostname = hostname[:-1]
+    hostname = hostname.removesuffix(".")
 
     if not hostname:
         return False
@@ -125,7 +125,7 @@ def is_valid_repository_html_url(html_url: object) -> bool:
         return False
 
     labels = ascii_hostname.split(".")
-    if any(
+    return not any(
         not label
         or len(label) > 63
         or not re.fullmatch(
@@ -133,10 +133,7 @@ def is_valid_repository_html_url(html_url: object) -> bool:
             label,
         )
         for label in labels
-    ):
-        return False
-
-    return True
+    )
 
 
 def parse_github_repository(item: object) -> dict[str, Any]:
@@ -147,12 +144,14 @@ def parse_github_repository(item: object) -> dict[str, Any]:
     """
     if not isinstance(item, dict):
         raise InvalidRepositoryMetadataError()
+
     repo_id = item.get("id")
     name = item.get("name")
     full_name = item.get("full_name")
     html_url = item.get("html_url")
     default_branch = item.get("default_branch")
     language = item.get("language")
+
     if (
         isinstance(repo_id, bool)
         or not isinstance(repo_id, int)
@@ -174,7 +173,9 @@ def parse_github_repository(item: object) -> dict[str, Any]:
         )
     ):
         raise InvalidRepositoryMetadataError()
+
     assert isinstance(html_url, str)
+
     return {
         "id": repo_id,
         "name": name,

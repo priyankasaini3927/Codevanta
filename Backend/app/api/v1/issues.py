@@ -1,4 +1,3 @@
-
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
@@ -12,7 +11,6 @@ from app.schemas.common import APIResponse
 from app.schemas.issues import IssuesDashboardResponse
 from app.services.github_api_client import GitHubApiClient
 from app.services.issues_service import IssuesService
-
 
 router = APIRouter(prefix="/issues")
 

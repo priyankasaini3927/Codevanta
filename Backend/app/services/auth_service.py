@@ -59,13 +59,15 @@ class AuthService:
     def _now() -> datetime:
         """Return a UTC datetime compatible with the existing naive DB columns."""
         return datetime.now(UTC).replace(tzinfo=None)
+
     @staticmethod
     def _create_http_client() -> httpx.Client:
         return httpx.Client(
-        timeout=HTTP_TIMEOUT,
-        follow_redirects=False,
-        trust_env=False,
-    ) 
+            timeout=HTTP_TIMEOUT,
+            follow_redirects=False,
+            trust_env=False,
+        )
+
     def _validate_oauth_configuration(self) -> None:
         if not all(
             (
@@ -272,7 +274,9 @@ class AuthService:
         value = payload.get(key)
         return value if isinstance(value, str) else None
 
-    def _expiry_from_seconds(self, payload: dict[str, Any], key: str) -> datetime | None:
+    def _expiry_from_seconds(
+        self, payload: dict[str, Any], key: str
+    ) -> datetime | None:
         if key not in payload:
             return None
         seconds = payload[key]
@@ -343,7 +347,9 @@ class AuthService:
                 "refresh_token_expires_at": refresh_token_expires_at,
             }
             if token is None:
-                self.db.add(GitHubOAuthToken(id=str(uuid4()), user_id=user.id, **values))
+                self.db.add(
+                    GitHubOAuthToken(id=str(uuid4()), user_id=user.id, **values)
+                )
             else:
                 for field, value in values.items():
                     setattr(token, field, value)
@@ -353,7 +359,9 @@ class AuthService:
             return user
         except (IntegrityError, SQLAlchemyError, ValueError) as exc:
             self.db.rollback()
-            logger.error("Unable to persist GitHub OAuth identity: %s", type(exc).__name__)
+            logger.error(
+                "Unable to persist GitHub OAuth identity: %s", type(exc).__name__
+            )
             raise DatabaseError() from exc
 
     def _encrypt_optional_token(self, token: object) -> str | None:

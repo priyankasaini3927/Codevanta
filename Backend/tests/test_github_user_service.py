@@ -44,7 +44,9 @@ def user_db() -> Session:
         engine.dispose()
 
 
-def make_user(db: Session, user_id: str = "user-a", github_id: int = 1, username: str = "alice") -> User:
+def make_user(
+    db: Session, user_id: str = "user-a", github_id: int = 1, username: str = "alice"
+) -> User:
     user = User(id=user_id, github_user_id=github_id, username=username)
     db.add(user)
     db.commit()
@@ -98,7 +100,9 @@ def now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-def installations_page(total_count: int, ids: list[int], *, next_url: str | None = None):
+def installations_page(
+    total_count: int, ids: list[int], *, next_url: str | None = None
+):
     headers = {}
     if next_url is not None:
         headers["Link"] = f'<{next_url}>; rel="next"'
@@ -114,6 +118,7 @@ def installations_page(total_count: int, ids: list[int], *, next_url: str | None
 
 # --- token acquisition ---
 
+
 def test_missing_user_token_fails_closed(user_db, user_settings) -> None:
     user = make_user(user_db)
     service = make_service(
@@ -126,7 +131,9 @@ def test_missing_user_token_fails_closed(user_db, user_settings) -> None:
         service.verify_installation_access(user, 777)
 
 
-def test_expired_token_without_refresh_token_fails_closed(user_db, user_settings) -> None:
+def test_expired_token_without_refresh_token_fails_closed(
+    user_db, user_settings
+) -> None:
     user = make_user(user_db)
     make_token(
         user_db,
@@ -160,6 +167,7 @@ def test_unreadable_token_fails_closed(user_db, user_settings) -> None:
 
 
 # --- provider verification / pagination ---
+
 
 def test_valid_user_token_verifies_installation_across_all_pages(
     user_db, user_settings
@@ -293,6 +301,7 @@ def test_unsafe_or_malformed_pagination_links_fail_closed(
 
 # --- token refresh ---
 
+
 def test_expired_token_is_refreshed_with_user_authorization(
     user_db, user_settings
 ) -> None:
@@ -333,20 +342,20 @@ def test_expired_token_is_refreshed_with_user_authorization(
     service.verify_installation_access(user, 777)
 
     token = user_db.scalar(select(GitHubOAuthToken))
-    assert decrypt_token(
-        token.access_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY
-    ) == "ghu_refreshed"
-    assert decrypt_token(
-        token.refresh_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY
-    ) == "ghr_rotated"
+    assert (
+        decrypt_token(token.access_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY)
+        == "ghu_refreshed"
+    )
+    assert (
+        decrypt_token(token.refresh_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY)
+        == "ghr_rotated"
+    )
     assert token.expires_at > now()
     assert token.refresh_token_expires_at > now()
     assert len(requests) == 2
 
 
-def test_refresh_releases_row_lock_before_http_call(
-    user_db, user_settings
-) -> None:
+def test_refresh_releases_row_lock_before_http_call(user_db, user_settings) -> None:
     user = make_user(user_db)
     make_token(
         user_db,
@@ -424,12 +433,14 @@ def test_stale_refresh_response_does_not_overwrite_concurrent_rotation(
     make_service(user_db, user_settings, handler).verify_installation_access(user, 777)
 
     token = user_db.scalar(select(GitHubOAuthToken))
-    assert decrypt_token(
-        token.access_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY
-    ) == "ghu_concurrent"
-    assert decrypt_token(
-        token.refresh_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY
-    ) == "ghr_new"
+    assert (
+        decrypt_token(token.access_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY)
+        == "ghu_concurrent"
+    )
+    assert (
+        decrypt_token(token.refresh_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY)
+        == "ghr_new"
+    )
     assert seen_authorizations == ["Bearer ghu_concurrent"]
 
 
@@ -479,12 +490,14 @@ def test_concurrent_rotation_without_usable_token_fails_closed(
         )
 
     token = user_db.scalar(select(GitHubOAuthToken))
-    assert decrypt_token(
-        token.access_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY
-    ) == "ghu_concurrent"
-    assert decrypt_token(
-        token.refresh_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY
-    ) == "ghr_new"
+    assert (
+        decrypt_token(token.access_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY)
+        == "ghu_concurrent"
+    )
+    assert (
+        decrypt_token(token.refresh_token_encrypted, user_settings.TOKEN_ENCRYPTION_KEY)
+        == "ghr_new"
+    )
     assert provider_calls == ["https://github.com/login/oauth/access_token"]
 
 
@@ -554,6 +567,7 @@ def test_expired_refresh_token_fails_closed_without_provider_call(
 
 
 # --- strict refresh response validation ---
+
 
 def refresh_payload(**overrides):
     payload = {

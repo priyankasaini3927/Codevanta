@@ -50,9 +50,7 @@ _SYMLINK_MODE = "120000"
 _SUBMODULE_MODE = "160000"
 _UNKNOWN_LANGUAGE = "unknown"
 # C0/C1 controls are excluded except tab, carriage return and line feed.
-_SUSPICIOUS_CONTROL_CHARACTERS = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]"
-)
+_SUSPICIOUS_CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 @dataclass(frozen=True)
@@ -131,9 +129,7 @@ class RepositoryFileFilterConfig:
         object.__setattr__(
             self,
             "generated_file_suffixes",
-            tuple(
-                suffix.lower() for suffix in self.generated_file_suffixes
-            ),
+            tuple(suffix.lower() for suffix in self.generated_file_suffixes),
         )
         object.__setattr__(
             self,
@@ -155,7 +151,7 @@ class RepositoryFileFilterConfig:
 
     def _normalize_extensions(self) -> frozenset[str]:
         if not isinstance(self.included_extensions, (frozenset, set)):
-            raise ValueError("included_extensions must be a set of extensions.")
+            raise TypeError("included_extensions must be a set of extensions.")
         included = frozenset(
             extension.lower()
             for extension in self.included_extensions
@@ -171,7 +167,7 @@ class RepositoryFileFilterConfig:
 
     def _normalize_languages(self) -> dict[str, str]:
         if not isinstance(self.language_by_extension, Mapping):
-            raise ValueError("language_by_extension must be a mapping.")
+            raise TypeError("language_by_extension must be a mapping.")
         languages: dict[str, str] = {}
         for extension, language in self.language_by_extension.items():
             if (
@@ -214,7 +210,9 @@ class RepositoryRetrievalContext:
         try:
             canonical_id = validate_repository_id(self.repository_id)
         except ValueError:
-            raise ValueError("repository_id must be a canonical lowercase UUID") from None
+            raise ValueError(
+                "repository_id must be a canonical lowercase UUID"
+            ) from None
         if canonical_id != self.repository_id:
             raise ValueError("repository_id must be a canonical lowercase UUID")
         if (
@@ -225,7 +223,10 @@ class RepositoryRetrievalContext:
             raise ValueError("github_repo_id must be a positive integer")
         if not isinstance(self.repository_name, str) or not self.repository_name:
             raise ValueError("repository_name must be a non-empty string")
-        if not isinstance(self.repository_full_name, str) or not self.repository_full_name:
+        if (
+            not isinstance(self.repository_full_name, str)
+            or not self.repository_full_name
+        ):
             raise ValueError("repository_full_name must be a non-empty string")
         # default_branch is intentionally not validated here (P2 owns refname
         # validation and terminal classification, including None/non-str).
@@ -245,7 +246,9 @@ class RepositoryCodeService:
         self.db = db
         self.settings = settings
         self.api_client = api_client or GitHubApiClient(settings)
-        self.installation_service = installation_service or InstallationService(db, settings)
+        self.installation_service = installation_service or InstallationService(
+            db, settings
+        )
         self.file_filter = file_filter or RepositoryFileFilterConfig()
 
     def retrieve_repository_code(
@@ -256,14 +259,22 @@ class RepositoryCodeService:
         commit_sha: str,
     ) -> RepositoryCodeSnapshot:
         """Return structured source data for one owned repository commit."""
-        if isinstance(installation_id, bool) or not isinstance(installation_id, int) or installation_id <= 0:
+        if (
+            isinstance(installation_id, bool)
+            or not isinstance(installation_id, int)
+            or installation_id <= 0
+        ):
             raise ValueError("Installation ID must be a positive integer.")
         try:
             canonical_repository_id = validate_repository_id(repository_id)
         except ValueError:
-            raise ValueError("Repository ID must be a canonical lowercase UUID.") from None
+            raise ValueError(
+                "Repository ID must be a canonical lowercase UUID."
+            ) from None
 
-        installation = self.installation_service.get_installation_for_user(user, installation_id)
+        installation = self.installation_service.get_installation_for_user(
+            user, installation_id
+        )
         # The installation lifecycle treats suspension as preventing repository
         # operations. Preserve ownership privacy by using the same safe error.
         if installation.suspended_at is not None:
@@ -364,34 +375,57 @@ class RepositoryCodeService:
         )
         entries = RepositoryCodeService._parse_tree(tree_payload)
         if len(entries) > file_filter.max_tree_entries:
-            raise GitHubAppProviderError("Repository tree is too large to retrieve safely.")
+            raise GitHubAppProviderError(
+                "Repository tree is too large to retrieve safely."
+            )
 
         selected: list[tuple[str, str, int]] = []
         skipped: list[SkippedRepositoryFile] = []
         for entry in entries:
             if not isinstance(entry, dict):
-                skipped.append(SkippedRepositoryFile(file_path="<invalid>", reason="invalid_tree_entry"))
+                skipped.append(
+                    SkippedRepositoryFile(
+                        file_path="<invalid>", reason="invalid_tree_entry"
+                    )
+                )
                 continue
             path = entry.get("path")
             if not isinstance(path, str) or not path:
-                skipped.append(SkippedRepositoryFile(file_path="<invalid>", reason="invalid_tree_entry"))
+                skipped.append(
+                    SkippedRepositoryFile(
+                        file_path="<invalid>", reason="invalid_tree_entry"
+                    )
+                )
                 continue
             reason = RepositoryCodeService._filter_reason_for(file_filter, path, entry)
             if reason is not None:
                 skipped.append(SkippedRepositoryFile(file_path=path, reason=reason))
                 continue
-            sha = RepositoryCodeService._validate_sha(entry.get("sha"), allow_error=True)
+            sha = RepositoryCodeService._validate_sha(
+                entry.get("sha"), allow_error=True
+            )
             size = entry.get("size")
-            if sha is None or isinstance(size, bool) or not isinstance(size, int) or size < 0:
-                skipped.append(SkippedRepositoryFile(file_path=path, reason="invalid_tree_entry"))
+            if (
+                sha is None
+                or isinstance(size, bool)
+                or not isinstance(size, int)
+                or size < 0
+            ):
+                skipped.append(
+                    SkippedRepositoryFile(file_path=path, reason="invalid_tree_entry")
+                )
                 continue
             # Enforce byte budgets before any blob request.
             if size > file_filter.max_file_bytes:
-                skipped.append(SkippedRepositoryFile(file_path=path, reason="oversized_file"))
+                skipped.append(
+                    SkippedRepositoryFile(file_path=path, reason="oversized_file")
+                )
                 continue
             if size > file_filter.max_total_source_bytes:
                 skipped.append(
-                    SkippedRepositoryFile(file_path=path, reason="total_size_limit_exceeded")
+                    SkippedRepositoryFile(
+                        file_path=path, reason="total_size_limit_exceeded"
+                    )
                 )
                 continue
             selected.append((path, sha, size))
@@ -401,11 +435,15 @@ class RepositoryCodeService:
         total_source_bytes = 0
         for path, blob_sha, size in selected:
             if attempted_fetches >= file_filter.max_files:
-                skipped.append(SkippedRepositoryFile(file_path=path, reason="file_limit_exceeded"))
+                skipped.append(
+                    SkippedRepositoryFile(file_path=path, reason="file_limit_exceeded")
+                )
                 continue
             if total_source_bytes + size > file_filter.max_total_source_bytes:
                 skipped.append(
-                    SkippedRepositoryFile(file_path=path, reason="total_size_limit_exceeded")
+                    SkippedRepositoryFile(
+                        file_path=path, reason="total_size_limit_exceeded"
+                    )
                 )
                 continue
             attempted_fetches += 1
@@ -420,7 +458,9 @@ class RepositoryCodeService:
                 size,
             )
             if failure_reason is not None:
-                skipped.append(SkippedRepositoryFile(file_path=path, reason=failure_reason))
+                skipped.append(
+                    SkippedRepositoryFile(file_path=path, reason=failure_reason)
+                )
                 continue
             assert content is not None
             files.append(
@@ -513,7 +553,9 @@ class RepositoryCodeService:
         if not isinstance(truncated, bool):
             raise GitHubAppProviderError()
         if truncated:
-            raise GitHubAppProviderError("Repository tree is too large to retrieve safely.")
+            raise GitHubAppProviderError(
+                "Repository tree is too large to retrieve safely."
+            )
         return entries
 
     def _filter_reason(self, path: str, entry: dict[str, Any]) -> str | None:
@@ -548,7 +590,10 @@ class RepositoryCodeService:
             lowered = directory.lower()
             if lowered in file_filter.excluded_directory_names:
                 return "excluded_directory"
-            if any(lowered.endswith(suffix) for suffix in file_filter.excluded_directory_suffixes):
+            if any(
+                lowered.endswith(suffix)
+                for suffix in file_filter.excluded_directory_suffixes
+            ):
                 return "excluded_directory"
 
         file_name = parts[-1]
@@ -617,7 +662,9 @@ class RepositoryCodeService:
 
         if not isinstance(payload, dict) or payload.get("encoding") != "base64":
             return None, "unsupported_encoding"
-        returned_sha = RepositoryCodeService._validate_sha(payload.get("sha"), allow_error=True)
+        returned_sha = RepositoryCodeService._validate_sha(
+            payload.get("sha"), allow_error=True
+        )
         if returned_sha != blob_sha:
             return None, "blob_sha_mismatch"
         encoded = payload.get("content")

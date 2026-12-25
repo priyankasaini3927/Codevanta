@@ -1,10 +1,14 @@
-﻿"""Focused tests for executable job discovery."""
+"""Focused tests for executable job discovery."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
 import pytest
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
 from app.core.job_lifecycle import (
     JOB_KIND_MARKER,
     JOB_STATUS_CANCELLED,
@@ -19,9 +23,6 @@ from app.core.job_lifecycle import (
 )
 from app.models.job import Job
 from app.worker.discovery import discover_executable_jobs
-from sqlalchemy import create_engine, func, select
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 REPO_ID = "22222222-2222-4222-8222-222222222222"
 

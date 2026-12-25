@@ -1,4 +1,3 @@
-
 import threading
 
 from fastapi import APIRouter, Depends, Request
@@ -130,9 +129,7 @@ def discover_github_installations(
 ) -> APIResponse[list[GitHubInstallationDiscoveryResponse]]:
     installations = service.discover_installations(user)
 
-    return APIResponse.ok(
-        data=[to_discovery_response(item) for item in installations]
-    )
+    return APIResponse.ok(data=[to_discovery_response(item) for item in installations])
 
 
 @router.post(

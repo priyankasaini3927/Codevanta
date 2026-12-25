@@ -63,10 +63,18 @@ def validate_snapshot_accounting(snapshot: RepositoryCodeSnapshot) -> None:
 
     if snapshot.retrieved_file_count != len(snapshot.files):
         _fail("analysis_input_mismatch", "retrieved_file_count does not match files")
-    if snapshot.selected_file_count != len(snapshot.files) + len(snapshot.skipped_files):
-        _fail("analysis_input_mismatch", "selected_file_count does not match accounted files")
+    if snapshot.selected_file_count != len(snapshot.files) + len(
+        snapshot.skipped_files
+    ):
+        _fail(
+            "analysis_input_mismatch",
+            "selected_file_count does not match accounted files",
+        )
     if snapshot.total_tree_entries < snapshot.selected_file_count:
-        _fail("analysis_input_mismatch", "total_tree_entries is less than selected_file_count")
+        _fail(
+            "analysis_input_mismatch",
+            "total_tree_entries is less than selected_file_count",
+        )
 
     seen: set[str] = set()
     for source_file in snapshot.files:
@@ -75,25 +83,44 @@ def validate_snapshot_accounting(snapshot: RepositoryCodeSnapshot) -> None:
             _fail("analysis_input_mismatch", "duplicate retrieved file path")
         seen.add(path)
         if source_file.repository_id != repository_id:
-            _fail("analysis_input_mismatch", "source file repository_id does not match snapshot")
+            _fail(
+                "analysis_input_mismatch",
+                "source file repository_id does not match snapshot",
+            )
         if source_file.commit_sha != commit_sha:
-            _fail("analysis_input_mismatch", "source file commit_sha does not match snapshot")
+            _fail(
+                "analysis_input_mismatch",
+                "source file commit_sha does not match snapshot",
+            )
         if source_file.github_repo_id != snapshot.github_repo_id:
-            _fail("analysis_input_mismatch", "source file github_repo_id does not match snapshot")
+            _fail(
+                "analysis_input_mismatch",
+                "source file github_repo_id does not match snapshot",
+            )
         if source_file.repository_name != snapshot.repository_name:
-            _fail("analysis_input_mismatch", "source file repository_name does not match snapshot")
+            _fail(
+                "analysis_input_mismatch",
+                "source file repository_name does not match snapshot",
+            )
         if source_file.file_name != path.rsplit("/", 1)[-1]:
             _fail("source_integrity_failed", "file_name does not match file_path")
-        expected_extension = "." + path.rsplit(".", 1)[-1] if "." in path.rsplit("/", 1)[-1] else ""
+        expected_extension = (
+            "." + path.rsplit(".", 1)[-1] if "." in path.rsplit("/", 1)[-1] else ""
+        )
         if source_file.file_extension != expected_extension:
             _fail("source_integrity_failed", "file_extension does not match file_path")
         if source_file.directory_hierarchy != path.split("/")[:-1]:
-            _fail("source_integrity_failed", "directory_hierarchy does not match file_path")
+            _fail(
+                "source_integrity_failed",
+                "directory_hierarchy does not match file_path",
+            )
 
     for skipped in snapshot.skipped_files:
         path = _validate_path(skipped.file_path)
         if path in seen:
-            _fail("analysis_input_mismatch", "a file cannot be both retrieved and skipped")
+            _fail(
+                "analysis_input_mismatch", "a file cannot be both retrieved and skipped"
+            )
         seen.add(path)
 
 
@@ -185,9 +212,17 @@ def reconcile_file_universe(
         else:
             if skip.issue is None or skip.issue.code == "day5_retrieval_skipped":
                 _fail("analysis_input_mismatch", "Day 6 skip provenance is invalid")
-            match = next((f for f in understanding.files if f.file_path == skip.file_path), None)
-            if match is None or match.parse_status != "skipped" or match.issue != skip.issue:
-                _fail("analysis_input_mismatch", "Day 6 skip has no matching file result")
+            match = next(
+                (f for f in understanding.files if f.file_path == skip.file_path), None
+            )
+            if (
+                match is None
+                or match.parse_status != "skipped"
+                or match.issue != skip.issue
+            ):
+                _fail(
+                    "analysis_input_mismatch", "Day 6 skip has no matching file result"
+                )
 
     return FileReconciliationReport(
         day5_file_paths=sorted(s_files),
@@ -264,7 +299,10 @@ def _parse_source_ast(source: str, file_path: str) -> ast.AST:
     try:
         return ast.parse(source, filename=file_path)
     except (SyntaxError, ValueError, MemoryError, RecursionError):
-        _fail("source_integrity_failed", "source could not be parsed for symbol validation")
+        _fail(
+            "source_integrity_failed",
+            "source could not be parsed for symbol validation",
+        )
 
 
 def _collect_ast_symbol_boundaries(
@@ -344,7 +382,9 @@ def _collect_ast_variable_symbols(source: str, file_path: str) -> set[_AstVariab
             if isinstance(node, ast.Name):
                 symbols.add(
                     (
-                        _ast_qualified_name(context_qualified_name, context_kind, node.id),
+                        _ast_qualified_name(
+                            context_qualified_name, context_kind, node.id
+                        ),
                         getattr(node, "lineno", 1),
                     )
                 )
@@ -406,7 +446,9 @@ def _validate_ast_symbol_boundaries(
         return
     boundaries = _collect_ast_symbol_boundaries(source, file_path)
     variables = _collect_ast_variable_symbols(source, file_path)
-    for qualified_name, kind, start_line, end_line in understanding_symbols(understood_file):
+    for qualified_name, kind, start_line, end_line in understanding_symbols(
+        understood_file
+    ):
         # Day 6 variables intentionally carry no end line and remain exact-line
         # anchors. Validate the name and exact line, but never invent a range.
         if kind == "variable":
@@ -424,7 +466,10 @@ def _validate_ast_symbol_boundaries(
             # end_line are used only at their exact start line.
             continue
         if not any(actual == end_line for actual in actual_ends):
-            _fail("source_integrity_failed", "symbol boundary does not match the parsed source")
+            _fail(
+                "source_integrity_failed",
+                "symbol boundary does not match the parsed source",
+            )
 
     # Day 6 also records class-scope variable definitions. They are not part of
     # the Day 7 symbol index, but validating them here keeps the whole variable
@@ -455,13 +500,17 @@ def _validate_file_integrity(
     if len(source_file.source_content) > limits.max_source_chars:
         _fail("source_integrity_failed", "source file exceeds the character limit")
     if len(source_bytes) != source_file.file_size:
-        _fail("source_integrity_failed", "source file size does not match Day 5 metadata")
+        _fail(
+            "source_integrity_failed", "source file size does not match Day 5 metadata"
+        )
 
     line_count = count_source_lines(source_file.source_content)
     if line_count > limits.max_source_lines:
         _fail("source_integrity_failed", "source file exceeds the line limit")
     if line_count != understood_file.line_count:
-        _fail("source_integrity_failed", "source line count does not match Day 6 output")
+        _fail(
+            "source_integrity_failed", "source line count does not match Day 6 output"
+        )
     if understood_file.repository_id != source_file.repository_id:
         _fail("analysis_input_mismatch", "file repository_id does not match")
     if understood_file.github_repo_id != source_file.github_repo_id:
@@ -482,14 +531,23 @@ def _validate_file_integrity(
     if understood_file.parse_status == "parsed":
         if understood_file.module is None:
             _fail("analysis_input_mismatch", "parsed file has no module")
-        for _name, _kind, start_line, end_line in understanding_symbols(understood_file):
+        for _name, _kind, start_line, end_line in understanding_symbols(
+            understood_file
+        ):
             if start_line < 1 or start_line > line_count:
-                _fail("source_integrity_failed", "symbol start line is outside the source")
+                _fail(
+                    "source_integrity_failed", "symbol start line is outside the source"
+                )
             if end_line is not None:
                 if end_line < start_line:
-                    _fail("source_integrity_failed", "symbol end line precedes start line")
+                    _fail(
+                        "source_integrity_failed", "symbol end line precedes start line"
+                    )
                 if end_line > line_count:
-                    _fail("source_integrity_failed", "symbol end line exceeds source line count")
+                    _fail(
+                        "source_integrity_failed",
+                        "symbol end line exceeds source line count",
+                    )
         _validate_ast_symbol_boundaries(
             source_file.source_content,
             path,
@@ -542,7 +600,9 @@ def understanding_symbols(
                 symbols.append((nested.qualified_name, "class", nested.line, None))
     for definition in module.module_definitions:
         if definition.kind in VARIABLE_DEFINITION_KINDS:
-            symbols.append((definition.qualified_name, "variable", definition.line, None))
+            symbols.append(
+                (definition.qualified_name, "variable", definition.line, None)
+            )
     return symbols
 
 
@@ -559,7 +619,9 @@ def bind_analysis_input(
     report = reconcile_file_universe(snapshot, understanding)
     understood_by_path = {file.file_path: file for file in understanding.files}
     files = [
-        _validate_file_integrity(source_file, understood_by_path[source_file.file_path], limits)
+        _validate_file_integrity(
+            source_file, understood_by_path[source_file.file_path], limits
+        )
         for source_file in sorted(snapshot.files, key=lambda item: item.file_path)
     ]
 

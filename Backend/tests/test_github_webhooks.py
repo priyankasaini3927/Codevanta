@@ -6,8 +6,14 @@ import json
 import uuid
 from datetime import UTC, datetime
 
-import app.services.github_webhook_service as webhook_module
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import app.services.github_webhook_service as webhook_module
 from app.api.v1.webhooks import (
     MAX_WEBHOOK_BODY_BYTES,
     get_github_webhook_body,
@@ -36,11 +42,6 @@ from app.models.user import User
 from app.models.user_installation_access import UserInstallationAccess
 from app.services.github_webhook_service import GitHubWebhookService
 from app.services.installation_service import installation_claim_key
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
-from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 SECRET = "test-webhook-secret"
 DELIVERY = "11111111-2222-3333-4444-555555555555"

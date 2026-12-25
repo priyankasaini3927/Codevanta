@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 
 MYSQL_TEST_URL_ENV = "CODEVANTA_TEST_MYSQL_URL"
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -55,7 +56,7 @@ def mysql_scratch_url(*, allowed_prefixes=ALLOWED_DATABASE_PREFIXES) -> str:
         )
     try:
         url = make_url(raw)
-    except Exception as exc:
+    except SQLAlchemyError as exc:
         raise RuntimeError(
             f"{MYSQL_TEST_URL_ENV} is not a valid database URL."
         ) from exc
@@ -134,7 +135,7 @@ def reset_scratch_database(engine) -> None:
                 invalidation_error: BaseException | None = None
                 try:
                     connection.invalidate()
-                except BaseException as exc:
+                except Exception as exc:  # noqa: BLE001
                     invalidation_error = exc
 
                 if original_error is None:

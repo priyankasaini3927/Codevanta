@@ -1,6 +1,7 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+
 from app.api.v1.auth import validate_csrf_request
 from app.api.v1.router import api_router
 from app.core.config import Settings, settings
@@ -37,9 +38,7 @@ def create_app(app_settings: Settings = settings) -> FastAPI:
         is_api_request = request_path == api_prefix or request_path.startswith(
             f"{api_prefix}/"
         )
-        has_session_cookie = bool(
-            request.cookies.get(app_settings.SESSION_COOKIE_NAME)
-        )
+        has_session_cookie = bool(request.cookies.get(app_settings.SESSION_COOKIE_NAME))
         if (
             is_api_request
             and request.method.upper() not in safe_methods
@@ -50,7 +49,9 @@ def create_app(app_settings: Settings = settings) -> FastAPI:
             except CSRFError as exc:
                 return JSONResponse(
                     status_code=exc.status_code,
-                    content=APIResponse.fail(code=exc.code, message=exc.message).model_dump(),
+                    content=APIResponse.fail(
+                        code=exc.code, message=exc.message
+                    ).model_dump(),
                 )
         return await call_next(request)
 

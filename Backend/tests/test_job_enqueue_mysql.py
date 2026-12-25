@@ -18,6 +18,10 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import event, func, inspect, select, text
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session, sessionmaker
+
 from app.core.exceptions import JobEnqueueValidationError, JobIdempotencyConflictError
 from app.core.job_lifecycle import (
     JOB_KIND_EXECUTABLE,
@@ -31,9 +35,6 @@ from app.core.job_lifecycle import (
 from app.models.job import Job
 from app.services import job_enqueue_service
 from app.services.job_enqueue_service import enqueue_executable_job
-from sqlalchemy import event, func, inspect, select, text
-from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import Session, sessionmaker
 from tests.mysql_test_support import (
     create_scratch_engine,
     mysql_scratch_url,

@@ -38,9 +38,8 @@ from app.schemas.code_understanding import (
     MAX_NORMALIZED_STATEMENT_LENGTH,
     MAX_QUALIFIED_NAME_LENGTH,
     MAX_SIGNATURE_LENGTH,
-    MAX_SYMBOL_QUALIFIED_NAME_LENGTH,
-    ParseIssueCode,
     ParsedPythonModule,
+    ParseIssueCode,
     PythonClass,
     PythonDecorator,
     PythonFunction,
@@ -62,15 +61,11 @@ _REDACTED_BYTES = b"<redacted>"
 _DOCSTRING_TRUNCATION_MARKER = "\n[truncated]"
 
 _SECRET_DOCSTRING_PATTERNS = (
-    re.compile(
-        r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b"
-    ),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(
-        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
-    ),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
 )
 _SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"(?i)\b(api[_-]?key|token|secret|password|passwd|authorization)"
@@ -107,9 +102,7 @@ _COMPOUND_KEYWORDS = frozenset(
 _EXPRESSION_DEPTH_KEYWORDS = frozenset(
     {"not", "if", "else", "await", "yield", "and", "or", "is", "in"}
 )
-_TWO_CHAR_OPERATORS = frozenset(
-    {"**", "//", "<<", ">>", "<=", ">=", "==", "!=", ":="}
-)
+_TWO_CHAR_OPERATORS = frozenset({"**", "//", "<<", ">>", "<=", ">=", "==", "!=", ":="})
 _ONE_CHAR_OPERATORS = frozenset("+-~*/@|&^%<>")
 _METHOD_DECORATOR_NAMES = {
     "staticmethod": "staticmethod",
@@ -119,7 +112,9 @@ _METHOD_DECORATOR_NAMES = {
 _FUNCTOOLS_DECORATOR_NAMES = {"cached_property": "property"}
 _PROPERTY_ATTRIBUTE_NAMES = frozenset({"setter", "deleter", "getter"})
 _TYPE_ALIAS_CLASSES = tuple(
-    candidate for candidate in (getattr(ast, "TypeAlias", None),) if candidate is not None
+    candidate
+    for candidate in (getattr(ast, "TypeAlias", None),)
+    if candidate is not None
 )
 
 
@@ -240,9 +235,7 @@ def _sanitize_docstring(value: str | None) -> str | None:
         return None
     text = value.replace("\r\n", "\n").replace("\r", "\n")
     text = "".join(
-        character
-        for character in text
-        if character in "\n\t" or ord(character) >= 32
+        character for character in text if character in "\n\t" or ord(character) >= 32
     )
     text = _PEM_BLOCK_PATTERN.sub(_REDACTED_STRING, text)
     for pattern in _SECRET_DOCSTRING_PATTERNS:
@@ -386,10 +379,14 @@ def _scan_source_limits(source: str, config: PythonParserConfig) -> int:
         if pair in _TWO_CHAR_OPERATORS:
             note_expression_depth()
             return 2
-
-        if character in "+-" and position > 0 and position + 1 < length:
-            if source[position - 1] in "eE" and source[position + 1].isdigit():
-                return 1  # Exponent sign in a numeric literal.
+        if (
+            character in "+-"
+            and position > 0
+            and position + 1 < length
+            and source[position - 1] in "eE"
+            and source[position + 1].isdigit()
+        ):
+            return 1
 
         if character == ".":
             if source.startswith("...", position):
@@ -444,9 +441,13 @@ def _scan_source_limits(source: str, config: PythonParserConfig) -> int:
             last_significant = None
             for state in strings:
                 state.escaped = False
-            if delimiter_depth == 0 and not any(
-                state.fstring and state.brace_depth > 0 for state in strings
-            ) and not continued:
+            if (
+                delimiter_depth == 0
+                and not any(
+                    state.fstring and state.brace_depth > 0 for state in strings
+                )
+                and not continued
+            ):
                 reset_expression_nesting()
             continue
 
@@ -521,13 +522,21 @@ def _scan_source_limits(source: str, config: PythonParserConfig) -> int:
 
             if state.fstring:
                 if character == "{":
-                    if state.brace_depth == 0 and index + 1 < length and source[index + 1] == "{":
+                    if (
+                        state.brace_depth == 0
+                        and index + 1 < length
+                        and source[index + 1] == "{"
+                    ):
                         index += 2
                         continue
                     state.brace_depth += 1
                     check_depth(estimated_depth())
                 elif character == "}":
-                    if state.brace_depth == 0 and index + 1 < length and source[index + 1] == "}":
+                    if (
+                        state.brace_depth == 0
+                        and index + 1 < length
+                        and source[index + 1] == "}"
+                    ):
                         index += 2
                         continue
                     if state.brace_depth > 0:
@@ -929,7 +938,7 @@ class _Extractor:
                     MAX_IMPORT_COMPONENT_LENGTH,
                     line=alias_line,
                 )
-                name = None
+
                 statement = f"import {module}"
                 if alias.asname:
                     alias_name = _bounded_text(
@@ -959,11 +968,14 @@ class _Extractor:
 
             prefix = "." * level
             module_name = getattr(node, "module", None) or ""
-            module = _bounded_text(
-                f"{prefix}{module_name}" or "",
-                MAX_IMPORT_COMPONENT_LENGTH,
-                line=alias_line,
-            ) or None
+            module = (
+                _bounded_text(
+                    f"{prefix}{module_name}" or "",
+                    MAX_IMPORT_COMPONENT_LENGTH,
+                    line=alias_line,
+                )
+                or None
+            )
             imported_name = _bounded_text(
                 "*" if alias.name == "*" else alias.name,
                 MAX_IMPORT_COMPONENT_LENGTH,
@@ -1091,11 +1103,15 @@ class _Extractor:
         self._reserve_symbol(line)
         name = _bounded_text(node.name, MAX_IDENTIFIER_LENGTH, line=line)
         qualified_name = self._qualified_name(context, name, line=line)
-        owner_qualified_name = _bounded_text(
-            context.qualified_name,
-            MAX_QUALIFIED_NAME_LENGTH,
-            line=line,
-        ) if context.qualified_name is not None else None
+        owner_qualified_name = (
+            _bounded_text(
+                context.qualified_name,
+                MAX_QUALIFIED_NAME_LENGTH,
+                line=line,
+            )
+            if context.qualified_name is not None
+            else None
+        )
         is_method = context.kind == "class"
         class_node = (
             self._class_nodes_by_id.get(context.class_node_id)
@@ -1155,11 +1171,15 @@ class _Extractor:
         self._reserve_symbol(line)
         name = _bounded_text(node.name, MAX_IDENTIFIER_LENGTH, line=line)
         qualified_name = self._qualified_name(context, name, line=line)
-        owner_qualified_name = _bounded_text(
-            context.qualified_name,
-            MAX_QUALIFIED_NAME_LENGTH,
-            line=line,
-        ) if context.qualified_name is not None else None
+        owner_qualified_name = (
+            _bounded_text(
+                context.qualified_name,
+                MAX_QUALIFIED_NAME_LENGTH,
+                line=line,
+            )
+            if context.qualified_name is not None
+            else None
+        )
         metaclass: str | None = None
         for keyword in node.keywords:
             if keyword.arg == "metaclass":
@@ -1233,7 +1253,9 @@ class _Extractor:
             elif canonical == "functools" and len(tail) == 1:
                 kinds.add(_FUNCTOOLS_DECORATOR_NAMES.get(tail[0], "unknown"))
             elif tail[-1] in _PROPERTY_ATTRIBUTE_NAMES:
-                if self._decorator_establishes_property(decorator, aliases, property_names):
+                if self._decorator_establishes_property(
+                    decorator, aliases, property_names
+                ):
                     kinds.add("property")
                 else:
                     kinds.add("unknown")
@@ -1281,7 +1303,9 @@ class _Extractor:
     ) -> tuple[list[PythonParameter], str]:
         arguments = node.args
         positional = list(arguments.posonlyargs) + list(arguments.args)
-        defaults: list[ast.expr | None] = [None] * (len(positional) - len(arguments.defaults))
+        defaults: list[ast.expr | None] = [None] * (
+            len(positional) - len(arguments.defaults)
+        )
         defaults.extend(arguments.defaults)
 
         parameters: list[PythonParameter] = []
@@ -1291,14 +1315,19 @@ class _Extractor:
             parameters.append(self._parameter(argument, "positional_only", default))
             parts.append(self._format_parameter(parameters[-1]))
         if arguments.posonlyargs and (
-            arguments.args or arguments.vararg or arguments.kwonlyargs or arguments.kwarg
+            arguments.args
+            or arguments.vararg
+            or arguments.kwonlyargs
+            or arguments.kwarg
         ):
             parts.append("/")
 
         offset = len(arguments.posonlyargs)
         for index, argument in enumerate(arguments.args):
             parameters.append(
-                self._parameter(argument, "positional_or_keyword", defaults[offset + index])
+                self._parameter(
+                    argument, "positional_or_keyword", defaults[offset + index]
+                )
             )
             parts.append(self._format_parameter(parameters[-1]))
 
@@ -1369,7 +1398,8 @@ class _Extractor:
             normalized = ast.unparse(redacted)
         except (RecursionError, MemoryError):
             _raise_expression_issue("expression_normalization_failed", line)
-        except Exception:
+        except Exception:  # noqa: BLE001
+            # Keep unexpected AST normalization failures inside the safe parser boundary.
             _raise_expression_issue("expression_normalization_failed", line)
         if len(normalized) > self.config.max_normalized_expression_length:
             _raise_expression_issue("expression_too_long", line)
@@ -1385,7 +1415,9 @@ class _Extractor:
         if start_line == end_line:
             return max(0, int(end_column) - int(start_column))
         total = 0
-        for index in range(int(start_line) - 1, min(int(end_line), len(self._line_lengths))):
+        for index in range(
+            int(start_line) - 1, min(int(end_line), len(self._line_lengths))
+        ):
             total += len(self._line_lengths[index])
         return total
 
@@ -1444,7 +1476,8 @@ class PythonSourceParser:
                 "parse_failed",
                 "The source file could not be parsed safely.",
             ) from None
-        except Exception:
+        except Exception:  # noqa: BLE001
+            # Do not expose unexpected parser internals for untrusted source.
             raise PythonSourceParseError(
                 "parse_failed",
                 "The source file could not be parsed safely.",
@@ -1467,7 +1500,8 @@ class PythonSourceParser:
                 "parse_failed",
                 "The source file could not be extracted safely.",
             ) from None
-        except Exception:
+        except Exception:  # noqa: BLE001
+            # Keep unexpected extraction failures inside the safe parser boundary.
             raise PythonSourceParseError(
                 "parse_failed",
                 "The source file could not be extracted safely.",

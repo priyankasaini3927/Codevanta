@@ -158,31 +158,35 @@ def _make_job(
 def _row_state(db: Session, job_id: str) -> dict[str, object] | None:
     table = Job.__table__
     with db.no_autoflush:
-        row = db.connection().execute(
-            select(
-                table.c.id,
-                table.c.job_kind,
-                table.c.job_type,
-                table.c.payload,
-                table.c.status,
-                table.c.attempts,
-                table.c.max_attempts,
-                table.c.available_at,
-                table.c.locked_at,
-                table.c.locked_by,
-                table.c.lease_token,
-                table.c.lease_expires_at,
-                table.c.started_at,
-                table.c.worker_heartbeat_at,
-                table.c.correlation_id,
-                table.c.completed_at,
-                table.c.last_error,
-                table.c.error_code,
-                table.c.idempotency_key,
-                table.c.created_at,
-                table.c.updated_at,
-            ).where(table.c.id == job_id)
-        ).one_or_none()
+        row = (
+            db.connection()
+            .execute(
+                select(
+                    table.c.id,
+                    table.c.job_kind,
+                    table.c.job_type,
+                    table.c.payload,
+                    table.c.status,
+                    table.c.attempts,
+                    table.c.max_attempts,
+                    table.c.available_at,
+                    table.c.locked_at,
+                    table.c.locked_by,
+                    table.c.lease_token,
+                    table.c.lease_expires_at,
+                    table.c.started_at,
+                    table.c.worker_heartbeat_at,
+                    table.c.correlation_id,
+                    table.c.completed_at,
+                    table.c.last_error,
+                    table.c.error_code,
+                    table.c.idempotency_key,
+                    table.c.created_at,
+                    table.c.updated_at,
+                ).where(table.c.id == job_id)
+            )
+            .one_or_none()
+        )
     return dict(row._mapping) if row is not None else None
 
 

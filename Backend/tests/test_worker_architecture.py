@@ -18,6 +18,7 @@ from types import MappingProxyType
 from unittest.mock import patch
 
 import pytest
+
 from app.core import job_lifecycle as lifecycle
 from app.core.config import Settings
 from app.core.exceptions import AppException, DatabaseError
@@ -111,9 +112,7 @@ _PERSISTENCE_NAMES = frozenset(
 )
 
 _COMBINED_IMPORTS = (
-    "import app.worker.contracts\n"
-    "import app.worker.errors\n"
-    "import app.worker.registry"
+    "import app.worker.contracts\nimport app.worker.errors\nimport app.worker.registry"
 )
 
 _OPERATION_IMPORTS = (
@@ -256,8 +255,7 @@ def test_worker_sources_only_import_approved_modules() -> None:
         database_imports = [
             (module, type_only)
             for module, type_only in _source_imports(path)
-            if module.split(".")[0]
-            in {"sqlalchemy", "pymysql", "aiomysql", "asyncmy"}
+            if module.split(".")[0] in {"sqlalchemy", "pymysql", "aiomysql", "asyncmy"}
         ]
         assert all(type_only for _, type_only in database_imports), path.name
 
@@ -519,6 +517,6 @@ def test_worker_types_share_the_lifecycle_source_of_truth() -> None:
     assert isinstance(lifecycle.EXECUTABLE_JOB_TYPES, frozenset)
 
     assert set(contracts._PAYLOAD_MODELS) == set(lifecycle.EXECUTABLE_JOB_TYPES)
-    assert not any(
-        name.endswith("JOB_TYPES") for name in vars(registry_module)
-    ), "the registry must not duplicate lifecycle job-type constants"
+    assert not any(name.endswith("JOB_TYPES") for name in vars(registry_module)), (
+        "the registry must not duplicate lifecycle job-type constants"
+    )

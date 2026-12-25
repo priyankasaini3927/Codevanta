@@ -138,13 +138,16 @@ class PythonFunction(_StrictModel):
     )
     is_async: bool
     is_method: bool
-    method_kind: Literal[
-        "instance",
-        "staticmethod",
-        "classmethod",
-        "property",
-        "unknown",
-    ] | None = None
+    method_kind: (
+        Literal[
+            "instance",
+            "staticmethod",
+            "classmethod",
+            "property",
+            "unknown",
+        ]
+        | None
+    ) = None
     decorators: list[PythonDecorator] = Field(default_factory=list)
     parameters: list[PythonParameter] = Field(default_factory=list)
     type_parameters: list[str] = Field(
@@ -256,7 +259,7 @@ class RepositorySourceUnderstanding(_StrictModel):
         return values
 
     @model_validator(mode="after")
-    def _validate_result_state(self) -> "RepositorySourceUnderstanding":
+    def _validate_result_state(self) -> RepositorySourceUnderstanding:
         if self.parse_status == "parsed":
             if self.module is None or self.issue is not None:
                 raise ValueError("parsed files require a module and no issue")
@@ -272,7 +275,10 @@ class RepositorySourceUnderstanding(_StrictModel):
 
         if self.module is not None or self.issue is None:
             raise ValueError("non-parsed files require an issue and no module")
-        if self.parse_status == "skipped" and self.issue.code == "day5_retrieval_skipped":
+        if (
+            self.parse_status == "skipped"
+            and self.issue.code == "day5_retrieval_skipped"
+        ):
             raise ValueError("retrieved files cannot use Day 5 retrieval provenance")
         if self.parse_status == "skipped" and self.issue.code in ERROR_ISSUE_CODES:
             raise ValueError("skipped files cannot use parser error issue codes")
@@ -339,7 +345,7 @@ class RepositoryCodeUnderstanding(_StrictModel):
         return validate_commit_sha(value)
 
     @model_validator(mode="after")
-    def _validate_accounting(self) -> "RepositoryCodeUnderstanding":
+    def _validate_accounting(self) -> RepositoryCodeUnderstanding:
         file_paths = [item.file_path for item in self.files]
         if len(file_paths) != len(set(file_paths)):
             raise ValueError("file paths must be unique")
@@ -359,11 +365,17 @@ class RepositoryCodeUnderstanding(_StrictModel):
 
         for item in self.files:
             if item.repository_id != self.repository_id:
-                raise ValueError("file repository_id does not match repository metadata")
+                raise ValueError(
+                    "file repository_id does not match repository metadata"
+                )
             if item.github_repo_id != self.github_repo_id:
-                raise ValueError("file github_repo_id does not match repository metadata")
+                raise ValueError(
+                    "file github_repo_id does not match repository metadata"
+                )
             if item.repository_name != self.repository_name:
-                raise ValueError("file repository_name does not match repository metadata")
+                raise ValueError(
+                    "file repository_name does not match repository metadata"
+                )
             if item.commit_sha != self.commit_sha:
                 raise ValueError("file commit_sha does not match repository metadata")
             path = PurePosixPath(item.file_path)
@@ -382,8 +394,13 @@ class RepositoryCodeUnderstanding(_StrictModel):
             if skipped.source == "day5_retrieval":
                 if skipped.file_path in files_by_path:
                     raise ValueError("a Day 5 skipped file cannot also be retrieved")
-                if skipped.issue is None or skipped.issue.code != "day5_retrieval_skipped":
-                    raise ValueError("Day 5 skips require Day 5 retrieval issue provenance")
+                if (
+                    skipped.issue is None
+                    or skipped.issue.code != "day5_retrieval_skipped"
+                ):
+                    raise ValueError(
+                        "Day 5 skips require Day 5 retrieval issue provenance"
+                    )
                 continue
 
             if skipped.issue is None or skipped.issue.code == "day5_retrieval_skipped":
@@ -405,9 +422,7 @@ class RepositoryCodeUnderstanding(_StrictModel):
         if any(item.file_path not in files_by_path for item in self.symbols):
             raise ValueError("symbol references an unknown file path")
 
-        expected_symbols: Counter[
-            tuple[str, str, str, int]
-        ] = Counter()
+        expected_symbols: Counter[tuple[str, str, str, int]] = Counter()
         for item in self.files:
             if item.parse_status != "parsed" or item.module is None:
                 continue
@@ -418,7 +433,12 @@ class RepositoryCodeUnderstanding(_StrictModel):
                 ] += 1
             for class_item in item.module.classes:
                 expected_symbols[
-                    (item.file_path, class_item.qualified_name, "class", class_item.line)
+                    (
+                        item.file_path,
+                        class_item.qualified_name,
+                        "class",
+                        class_item.line,
+                    )
                 ] += 1
             for definition in item.module.module_definitions:
                 if definition.kind in VARIABLE_DEFINITION_KINDS:
@@ -434,7 +454,9 @@ class RepositoryCodeUnderstanding(_StrictModel):
             raise ValueError("symbol index does not reconcile with parsed modules")
 
         parsed = sum(1 for item in self.files if item.parse_status == "parsed")
-        skipped_in_files = sum(1 for item in self.files if item.parse_status == "skipped")
+        skipped_in_files = sum(
+            1 for item in self.files if item.parse_status == "skipped"
+        )
         errors = sum(1 for item in self.files if item.parse_status == "error")
         day5_skips = sum(
             1 for item in self.skipped_files if item.source == "day5_retrieval"
@@ -454,9 +476,7 @@ class RepositoryCodeUnderstanding(_StrictModel):
         if self.total_input_files != len(self.files) + day5_skips:
             raise ValueError("total_input_files does not match accounted inputs")
         if (
-            self.parsed_file_count
-            + self.skipped_file_count
-            + self.error_file_count
+            self.parsed_file_count + self.skipped_file_count + self.error_file_count
             != self.total_input_files
         ):
             raise ValueError("file counts do not reconcile")
@@ -484,10 +504,11 @@ __all__ = [
     "MAX_SIGNATURE_LENGTH",
     "MAX_SKIPPED_REASON_LENGTH",
     "MAX_SYMBOL_QUALIFIED_NAME_LENGTH",
-    "ParsedPythonModule",
+    "VARIABLE_DEFINITION_KINDS",
     "ParseIssue",
     "ParseIssueCode",
     "ParseStatus",
+    "ParsedPythonModule",
     "PythonClass",
     "PythonDecorator",
     "PythonFunction",
@@ -498,5 +519,4 @@ __all__ = [
     "RepositorySourceUnderstanding",
     "SkippedUnderstandingFile",
     "SymbolReference",
-    "VARIABLE_DEFINITION_KINDS",
 ]

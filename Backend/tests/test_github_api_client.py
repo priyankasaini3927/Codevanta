@@ -4,26 +4,29 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from app.core.config import Settings
 from app.core.exceptions import (
-    GitHubAppConfigurationError,
     GitHubAppProviderError,
     GitHubResourceNotFoundError,
 )
 from app.services.github_api_client import GitHubApiClient
-from app.services.github_app_service import InstallationAccessToken, InstallationTokenCache
+from app.services.github_app_service import (
+    InstallationAccessToken,
+    InstallationTokenCache,
+)
 
 BASE = "https://api.github.com"
 FAR_FUTURE = "2030-01-01T00:00:00Z"
 
 
 def make_settings(**overrides) -> Settings:
-    values = dict(
-        GITHUB_API_BASE_URL=BASE,
-        GITHUB_API_VERSION="2022-11-28",
-        DATABASE_URL="mysql+pymysql://test_user:***@localhost:3306/test_codevanta",
-    )
+    values = {
+        "GITHUB_API_BASE_URL": BASE,
+        "GITHUB_API_VERSION": "2022-11-28",
+        "DATABASE_URL": "mysql+pymysql://test_user:***@localhost:3306/test_codevanta",
+    }
     values.update(overrides)
     return Settings(**values)
 
@@ -42,7 +45,9 @@ class FakeTokenService:
         self.error = error
         self.delay = delay
 
-    def create_installation_token(self, installation_id: int) -> InstallationAccessToken:
+    def create_installation_token(
+        self, installation_id: int
+    ) -> InstallationAccessToken:
         self.calls.append(installation_id)
         if self.delay:
             time.sleep(self.delay)
@@ -60,6 +65,7 @@ class FakeClock:
 
 
 # --- Token cache ---
+
 
 def test_token_cache_miss_then_hit_reuses_token() -> None:
     provider = FakeTokenService()
@@ -140,6 +146,7 @@ def test_token_cache_token_not_in_repr() -> None:
 
 # --- API client ---
 
+
 def make_client(handler, token_provider=None, settings=None) -> GitHubApiClient:
     return GitHubApiClient(
         settings or make_settings(),
@@ -171,11 +178,15 @@ def test_api_client_sends_correct_headers_and_returns_json() -> None:
     assert req.headers["user-agent"] == "Codevanta"
 
 
-def test_api_client_http_error_is_safe_and_does_not_leak_token_or_jwt(tmp_path, caplog) -> None:
+def test_api_client_http_error_is_safe_and_does_not_leak_token_or_jwt(
+    tmp_path, caplog
+) -> None:
     marker = "ghs-installation-9"
 
     def handler(request):
-        return httpx.Response(500, text=f"boom {request.headers['authorization']} {marker}")
+        return httpx.Response(
+            500, text=f"boom {request.headers['authorization']} {marker}"
+        )
 
     client = make_client(handler)
     with pytest.raises(GitHubAppProviderError) as exc:
@@ -186,7 +197,9 @@ def test_api_client_http_error_is_safe_and_does_not_leak_token_or_jwt(tmp_path, 
 
 
 @pytest.mark.parametrize("status_code", [404, 410])
-def test_api_client_missing_resource_is_distinguished_when_opted_in(status_code) -> None:
+def test_api_client_missing_resource_is_distinguished_when_opted_in(
+    status_code,
+) -> None:
     def handler(request):
         return httpx.Response(status_code, text="resource is gone")
 
@@ -197,7 +210,9 @@ def test_api_client_missing_resource_is_distinguished_when_opted_in(status_code)
 
 
 @pytest.mark.parametrize("status_code", [401, 403, 429, 500])
-def test_api_provider_failures_are_not_treated_as_missing_resources(status_code) -> None:
+def test_api_provider_failures_are_not_treated_as_missing_resources(
+    status_code,
+) -> None:
     def handler(request):
         return httpx.Response(status_code, text="provider failure")
 
@@ -255,7 +270,14 @@ def test_api_client_does_not_follow_redirect() -> None:
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("url", ["https://evil.example/x", "//evil.example/x", "https://api.github.com.evil.example/x"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.example/x",
+        "//evil.example/x",
+        "https://api.github.com.evil.example/x",
+    ],
+)
 def test_api_client_rejects_initial_url_to_unexpected_host(url) -> None:
     client = make_client(lambda r: httpx.Response(200, json={}))
     with pytest.raises(GitHubAppProviderError):
@@ -276,7 +298,9 @@ def test_api_client_post_json_body() -> None:
         return httpx.Response(201, json={"created": True})
 
     client = make_client(handler)
-    assert client.request_json(3, "POST", "/app/things", json_body={"a": 1}) == {"created": True}
+    assert client.request_json(3, "POST", "/app/things", json_body={"a": 1}) == {
+        "created": True
+    }
     assert seen[0].method == "POST"
     assert seen[0].content == b'{"a":1}'
 
@@ -288,6 +312,7 @@ def test_api_client_no_content_returns_none() -> None:
 
 # --- Pagination ---
 
+
 def page_handler(pages):
     def handler(request):
         key = str(request.url)
@@ -296,13 +321,18 @@ def page_handler(pages):
         status, payload, link = pages[key]
         headers = {"Link": link} if link else {}
         return httpx.Response(status, json=payload, headers=headers)
+
     return handler
 
 
 def test_pagination_single_page_without_link_header() -> None:
-    client = make_client(page_handler({
-        "https://api.github.com/items": (200, [{"n": 1}], None),
-    }))
+    client = make_client(
+        page_handler(
+            {
+                "https://api.github.com/items": (200, [{"n": 1}], None),
+            }
+        )
+    )
     assert client.get_paginated_list(1, "/items") == [{"n": 1}]
 
 
@@ -310,11 +340,13 @@ def test_pagination_multiple_pages_follows_next_and_keeps_auth() -> None:
     seen_auth = []
     pages = {
         "https://api.github.com/items?per_page=2": (
-            200, [{"n": 1}, {"n": 2}],
+            200,
+            [{"n": 1}, {"n": 2}],
             '<https://api.github.com/items?per_page=2&page=2>; rel="next", <https://api.github.com/items?per_page=2&page=3>; rel="last"',
         ),
         "https://api.github.com/items?per_page=2&page=2": (
-            200, [{"n": 3}],
+            200,
+            [{"n": 3}],
             '<https://api.github.com/items?per_page=2&page=3>; rel="next"',
         ),
         "https://api.github.com/items?per_page=2&page=3": (200, [{"n": 4}], None),
@@ -331,72 +363,106 @@ def test_pagination_multiple_pages_follows_next_and_keeps_auth() -> None:
 
 
 def test_pagination_empty_result_set() -> None:
-    client = make_client(page_handler({
-        "https://api.github.com/items": (200, [], None),
-    }))
+    client = make_client(
+        page_handler(
+            {
+                "https://api.github.com/items": (200, [], None),
+            }
+        )
+    )
     assert client.get_paginated_list(1, "/items") == []
 
 
-@pytest.mark.parametrize("link", [
-    "not-a-link-header",
-    '<https://api.github.com/items?page=2>; rel=next',  # unquoted rel
-    '<https://api.github.com/items?page=2>',  # no rel
-    '<>; rel="next"',
-])
+@pytest.mark.parametrize(
+    "link",
+    [
+        "not-a-link-header",
+        "<https://api.github.com/items?page=2>; rel=next",  # unquoted rel
+        "<https://api.github.com/items?page=2>",  # no rel
+        '<>; rel="next"',
+    ],
+)
 def test_pagination_malformed_link_header_rejected(link) -> None:
-    client = make_client(page_handler({
-        "https://api.github.com/items": (200, [{"n": 1}], link),
-    }))
+    client = make_client(
+        page_handler(
+            {
+                "https://api.github.com/items": (200, [{"n": 1}], link),
+            }
+        )
+    )
     with pytest.raises(GitHubAppProviderError):
         client.get_paginated_list(1, "/items")
 
 
 def test_pagination_unexpected_host_rejected() -> None:
-    client = make_client(page_handler({
-        "https://api.github.com/items": (
-            200, [{"n": 1}],
-            '<https://evil.example/items?page=2>; rel="next"',
-        ),
-    }))
+    client = make_client(
+        page_handler(
+            {
+                "https://api.github.com/items": (
+                    200,
+                    [{"n": 1}],
+                    '<https://evil.example/items?page=2>; rel="next"',
+                ),
+            }
+        )
+    )
     with pytest.raises(GitHubAppProviderError):
         client.get_paginated_list(1, "/items")
 
 
 def test_pagination_http_error_on_subsequent_page() -> None:
-    client = make_client(page_handler({
-        "https://api.github.com/items": (
-            200, [{"n": 1}],
-            '<https://api.github.com/items?page=2>; rel="next"',
-        ),
-        "https://api.github.com/items?page=2": (500, {"message": "boom ghs-installation-1"}, None),
-    }))
+    client = make_client(
+        page_handler(
+            {
+                "https://api.github.com/items": (
+                    200,
+                    [{"n": 1}],
+                    '<https://api.github.com/items?page=2>; rel="next"',
+                ),
+                "https://api.github.com/items?page=2": (
+                    500,
+                    {"message": "boom ghs-installation-1"},
+                    None,
+                ),
+            }
+        )
+    )
     with pytest.raises(GitHubAppProviderError) as exc:
         client.get_paginated_list(1, "/items")
     assert "ghs-installation-1" not in str(exc.value)
 
 
 def test_pagination_non_list_page_rejected() -> None:
-    client = make_client(page_handler({
-        "https://api.github.com/items": (200, {"items": []}, None),
-    }))
+    client = make_client(
+        page_handler(
+            {
+                "https://api.github.com/items": (200, {"items": []}, None),
+            }
+        )
+    )
     with pytest.raises(GitHubAppProviderError):
         client.get_paginated_list(1, "/items")
 
 
 def test_pagination_cycle_rejected() -> None:
-    client = make_client(page_handler({
-        "https://api.github.com/items": (
-            200, [{"n": 1}],
-            '<https://api.github.com/items>; rel="next"',
-        ),
-    }))
+    client = make_client(
+        page_handler(
+            {
+                "https://api.github.com/items": (
+                    200,
+                    [{"n": 1}],
+                    '<https://api.github.com/items>; rel="next"',
+                ),
+            }
+        )
+    )
     with pytest.raises(GitHubAppProviderError):
         client.get_paginated_list(1, "/items")
 
 
 def test_settings_token_refresh_skew_default_and_validation() -> None:
     assert make_settings().GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS == 300
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         make_settings(GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS=-1)
 
 
@@ -413,7 +479,9 @@ def test_api_client_uses_cache_for_token(tmp_path) -> None:
         make_settings(),
         token_provider=cache,
         http_client_factory=lambda: httpx.Client(
-            transport=httpx.MockTransport(handler), timeout=httpx.Timeout(1.0), follow_redirects=False
+            transport=httpx.MockTransport(handler),
+            timeout=httpx.Timeout(1.0),
+            follow_redirects=False,
         ),
     )
     client.get_json(11, "/a")

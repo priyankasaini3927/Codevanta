@@ -26,7 +26,9 @@ def get_auth_service(
 CSRF_HEADER_NAME = "X-CSRF-Token"
 
 
-def _set_auth_cookies(response: Response, settings: Settings, session_token: str) -> None:
+def _set_auth_cookies(
+    response: Response, settings: Settings, session_token: str
+) -> None:
     response.set_cookie(
         key=settings.SESSION_COOKIE_NAME,
         value=session_token,
@@ -109,9 +111,13 @@ def validate_csrf_request(request: Request) -> None:
 
     if not session_token or not cookie_token or not header_token:
         raise CSRFError()
-    if not hmac.compare_digest(cookie_token.encode("utf-8"), header_token.encode("utf-8")):
+    if not hmac.compare_digest(
+        cookie_token.encode("utf-8"), header_token.encode("utf-8")
+    ):
         raise CSRFError()
-    if not verify_csrf_token(header_token, session_token, settings.TOKEN_ENCRYPTION_KEY):
+    if not verify_csrf_token(
+        header_token, session_token, settings.TOKEN_ENCRYPTION_KEY
+    ):
         raise CSRFError()
 
 

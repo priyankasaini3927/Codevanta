@@ -1,4 +1,4 @@
-﻿"""Worker-domain typed errors.
+"""Worker-domain typed errors.
 
 These errors are used by worker/runtime boundary code to communicate safe,
 classified failures. They do not schedule retries, claim jobs, or mutate

@@ -7,9 +7,7 @@ from app.database.base import Base
 class GitHubOAuthToken(Base):
     __tablename__ = "github_oauth_tokens"
 
-    __table_args__ = (
-        UniqueConstraint("user_id", name="uq_github_oauth_tokens_user"),
-    )
+    __table_args__ = (UniqueConstraint("user_id", name="uq_github_oauth_tokens_user"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
 

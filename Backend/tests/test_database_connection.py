@@ -12,12 +12,6 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from app.database.connection import (
-    MYSQL_UTC_TIME_ZONE,
-    create_configured_engine,
-    register_mysql_utc,
-    set_mysql_session_utc,
-)
 from sqlalchemy import (
     Column,
     DateTime,
@@ -30,6 +24,13 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.engine import Engine
+
+from app.database.connection import (
+    MYSQL_UTC_TIME_ZONE,
+    create_configured_engine,
+    register_mysql_utc,
+    set_mysql_session_utc,
+)
 from tests.mysql_test_support import create_scratch_engine, mysql_scratch_url
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]

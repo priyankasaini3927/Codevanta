@@ -1,4 +1,4 @@
-﻿from collections import deque
+from collections import deque
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from traceback import format_exception
@@ -6,6 +6,7 @@ from types import MappingProxyType
 from uuid import UUID
 
 import pytest
+
 from app.core.config import Settings
 from app.core.exceptions import AppException
 from app.core.job_lifecycle import (
@@ -280,7 +281,9 @@ def test_claimed_job_rejects_non_canonical_lease_tokens(lease_token: object) -> 
         {"attempts": 0, "max_attempts": MAX_ATTEMPTS + 1},
     ],
 )
-def test_claimed_job_rejects_invalid_attempt_budgets(overrides: dict[str, object]) -> None:
+def test_claimed_job_rejects_invalid_attempt_budgets(
+    overrides: dict[str, object],
+) -> None:
     with pytest.raises(ValueError):
         _claimed_job(**overrides)
 
@@ -462,7 +465,17 @@ def test_claimed_job_accepts_safe_correlation_ids(correlation_id: str) -> None:
 
 @pytest.mark.parametrize(
     "correlation_id",
-    ["", "line\nbreak", "nul\u0000", "esc\u001b", "del\u007f", "c1\u0085x", "bidi\u202e", "bidi\u2066", "a" * 101],
+    [
+        "",
+        "line\nbreak",
+        "nul\u0000",
+        "esc\u001b",
+        "del\u007f",
+        "c1\u0085x",
+        "bidi\u202e",
+        "bidi\u2066",
+        "a" * 101,
+    ],
 )
 def test_claimed_job_rejects_unsafe_correlation_ids(correlation_id: str) -> None:
     with pytest.raises(ValueError):
@@ -506,7 +519,9 @@ def test_job_execution_context_accepts_valid_values() -> None:
         {"session_factory": "not-callable"},
     ],
 )
-def test_job_execution_context_rejects_invalid_values(overrides: dict[str, object]) -> None:
+def test_job_execution_context_rejects_invalid_values(
+    overrides: dict[str, object],
+) -> None:
     base: dict[str, object] = {
         "job": _claimed_job(),
         "worker_id": "worker-1",
@@ -568,7 +583,9 @@ def test_job_execution_result_accepts_failed() -> None:
         },
     ],
 )
-def test_job_execution_result_rejects_invalid_outcomes(overrides: dict[str, object]) -> None:
+def test_job_execution_result_rejects_invalid_outcomes(
+    overrides: dict[str, object],
+) -> None:
     with pytest.raises(ValueError):
         JobExecutionResult(**overrides)
 
@@ -587,7 +604,9 @@ def test_job_execution_result_rejects_invalid_error_codes(error_code: str) -> No
         )
 
 
-@pytest.mark.parametrize("error_message", ["", "   ", "line\nbreak", "carriage\rreturn"])
+@pytest.mark.parametrize(
+    "error_message", ["", "   ", "line\nbreak", "carriage\rreturn"]
+)
 def test_job_execution_result_rejects_empty_and_multiline_messages(
     error_message: str,
 ) -> None:
@@ -666,7 +685,9 @@ def test_worker_error_defaults_and_inheritance(
 
 
 def test_worker_errors_accept_safe_custom_values() -> None:
-    retryable = RetryableJobError("Temporary upstream timeout.", code="upstream_timeout")
+    retryable = RetryableJobError(
+        "Temporary upstream timeout.", code="upstream_timeout"
+    )
     terminal = TerminalJobError("Payload is not supported.", code="payload_invalid")
 
     assert retryable.code == "upstream_timeout"
@@ -691,7 +712,9 @@ def test_worker_errors_reject_unsafe_control_characters(message: str) -> None:
         TerminalJobError(message, code="safe_code")
 
 
-@pytest.mark.parametrize("code", ["UPPER", "Bad-Code", "has space", "token_value", "a" * 101])
+@pytest.mark.parametrize(
+    "code", ["UPPER", "Bad-Code", "has space", "token_value", "a" * 101]
+)
 def test_worker_errors_reject_unsafe_codes(code: str) -> None:
     with pytest.raises(ValueError):
         RetryableJobError("Temporary upstream timeout.", code=code)
@@ -709,7 +732,9 @@ def test_worker_error_validation_suppresses_secret_bearing_context() -> None:
         raise RuntimeError("upstream failed with " + _AUDIT_SECRET)
     except RuntimeError:
         with pytest.raises(ValueError) as caught:
-            RetryableJobError("upstream failed with " + _AUDIT_SECRET, code="upstream_failed")
+            RetryableJobError(
+                "upstream failed with " + _AUDIT_SECRET, code="upstream_failed"
+            )
 
     exc = caught.value
     rendered = "".join(format_exception(exc))

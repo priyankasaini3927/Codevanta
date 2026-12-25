@@ -1,11 +1,11 @@
 """Bounded subprocess adapters for Ruff and Bandit static analysis.
 
 Repository source is never executed. Source text is passed only through stdin,
-arguments are fixed by application configuration, and repository tool config is
-never discovered. All stdout/stderr reads are byte-bounded.
+arguments are fixed by application configuration, and repository tool config
+is never discovered. All stdout/stderr reads are byte-bounded.
 
-The configured ``total_timeout_seconds`` value is a best-effort analysis budget.
-Work is coordinated by a thread pool, so a task that does not terminate
+The configured ``total_timeout_seconds`` value is a best-effort analysis
+budget. Work is coordinated by a thread pool, so a task that does not terminate
 promptly can outlive the nominal deadline; this is not a strict end-to-end
 wall-clock guarantee. Per-tool timeouts and deterministic cleanup remain the
 primary subprocess protections.
@@ -85,9 +85,11 @@ def _bounded_reader(
         chunk = stream.read(_READ_CHUNK_BYTES)
         if not chunk:
             break
+
         remaining = limit - total
         if remaining > 0:
             sink.extend(chunk[:remaining])
+
         total += len(chunk)
         if total > limit:
             overflow_event.set()
@@ -118,12 +120,13 @@ def _invoke_tool(
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
+
     stdout = bytearray()
     stderr = bytearray()
     overflow_event = threading.Event()
 
     with tempfile.TemporaryDirectory(prefix="codevanta-analysis-") as safe_cwd:
-        process = subprocess.Popen(  # noqa: S603 - argv is fixed and shell is disabled
+        process = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -132,6 +135,7 @@ def _invoke_tool(
             env=env,
             shell=False,
         )
+
         writer = threading.Thread(
             target=_write_stdin,
             args=(process.stdin, source.encode("utf-8")),
@@ -147,12 +151,14 @@ def _invoke_tool(
             args=(process.stderr, output_limit_bytes, stderr, overflow_event),
             daemon=True,
         )
+
         writer.start()
         stdout_reader.start()
         stderr_reader.start()
 
         deadline = time.monotonic() + timeout_seconds
         timed_out = False
+
         while process.poll() is None:
             if overflow_event.is_set():
                 try:
@@ -160,6 +166,7 @@ def _invoke_tool(
                 except OSError:
                     pass
                 break
+
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
@@ -168,6 +175,7 @@ def _invoke_tool(
                 except OSError:
                     pass
                 break
+
             try:
                 process.wait(timeout=min(0.1, remaining))
             except subprocess.TimeoutExpired:
@@ -197,6 +205,7 @@ def _invoke_tool(
         and process.returncode is not None
         and process.returncode in _RUFF_ALLOWED_EXIT_CODES | _BANDIT_ALLOWED_EXIT_CODES
     )
+
     return ToolInvocationResult(
         ok=ok,
         stdout=bytes(stdout),
@@ -214,18 +223,22 @@ def _source_lines(source: str) -> list[str]:
 def _excerpt(source: str, line_number: int | None, limit: int) -> str:
     if line_number is None:
         return ""
+
     lines = _source_lines(source)
     if not 1 <= line_number <= len(lines):
         return ""
+
     return redact_text(lines[line_number - 1], limit)
 
 
-def _ruff_severity_and_category(code: str) -> tuple[AnalysisSeverity, AnalysisCategory]:
+def _ruff_severity_and_category(
+    code: str,
+) -> tuple[AnalysisSeverity, AnalysisCategory]:
     if code.startswith("S"):
         return "high", "security"
     if code.startswith("B"):
         return "medium", "best_practice"
-    if code.startswith("F") or code.startswith("E9"):
+    if code.startswith(("F", "E9")):
         return "medium", "correctness"
     return "low", "style"
 
@@ -240,24 +253,45 @@ def normalize_ruff_json(
 
     if not isinstance(payload, list):
         raise StaticAnalysisError(message="Ruff returned an invalid JSON structure.")
+
     findings: list[RawFinding] = []
     output_issues: list[AnalysisIssue] = []
+
     for entry in payload:
         if not isinstance(entry, dict):
-            output_issues.append(issue("finding_validation_rejected", "A tool entry was rejected."))
+            output_issues.append(
+                issue("finding_validation_rejected", "A tool entry was rejected.")
+            )
             continue
+
         code = entry.get("code")
         message = entry.get("message")
         location = entry.get("location")
-        if not isinstance(code, str) or not isinstance(message, str) or not isinstance(location, dict):
-            output_issues.append(issue("finding_validation_rejected", "A tool entry was rejected."))
+
+        if (
+            not isinstance(code, str)
+            or not isinstance(message, str)
+            or not isinstance(location, dict)
+        ):
+            output_issues.append(
+                issue("finding_validation_rejected", "A tool entry was rejected.")
+            )
             continue
+
         line_number = location.get("row")
-        if not isinstance(line_number, int) or isinstance(line_number, bool) or line_number < 1:
-            output_issues.append(issue("finding_validation_rejected", "A tool entry was rejected."))
+        if (
+            not isinstance(line_number, int)
+            or isinstance(line_number, bool)
+            or line_number < 1
+        ):
+            output_issues.append(
+                issue("finding_validation_rejected", "A tool entry was rejected.")
+            )
             continue
+
         severity, category = _ruff_severity_and_category(code.upper())
         excerpt = _excerpt(source, line_number, limits.evidence_excerpt_chars)
+
         try:
             findings.append(
                 RawFinding(
@@ -275,7 +309,10 @@ def normalize_ruff_json(
                 )
             )
         except ValueError:
-            output_issues.append(issue("finding_validation_rejected", "A tool entry was rejected."))
+            output_issues.append(
+                issue("finding_validation_rejected", "A tool entry was rejected.")
+            )
+
     return findings, output_issues
 
 
@@ -284,6 +321,7 @@ _BANDIT_SEVERITY: dict[str, AnalysisSeverity] = {
     "MEDIUM": "medium",
     "LOW": "low",
 }
+
 _BANDIT_CONFIDENCE: dict[str, Confidence] = {
     "HIGH": "high",
     "MEDIUM": "medium",
@@ -301,20 +339,26 @@ def normalize_bandit_json(
 
     if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
         raise StaticAnalysisError(message="Bandit returned an invalid JSON structure.")
+
     if payload.get("errors"):
         raise StaticAnalysisError(message="Bandit reported analysis errors.")
 
     findings: list[RawFinding] = []
     output_issues: list[AnalysisIssue] = []
+
     for entry in payload["results"]:
         if not isinstance(entry, dict):
-            output_issues.append(issue("finding_validation_rejected", "A tool entry was rejected."))
+            output_issues.append(
+                issue("finding_validation_rejected", "A tool entry was rejected.")
+            )
             continue
+
         rule_id = entry.get("test_id")
         message = entry.get("issue_text")
         line_number = entry.get("line_number")
         raw_severity = entry.get("issue_severity")
         raw_confidence = entry.get("issue_confidence")
+
         if (
             not isinstance(rule_id, str)
             or not isinstance(message, str)
@@ -324,17 +368,30 @@ def normalize_bandit_json(
             or not isinstance(raw_severity, str)
             or not isinstance(raw_confidence, str)
         ):
-            output_issues.append(issue("finding_validation_rejected", "A tool entry was rejected."))
+            output_issues.append(
+                issue("finding_validation_rejected", "A tool entry was rejected.")
+            )
             continue
+
         severity = _BANDIT_SEVERITY.get(raw_severity.upper())
         confidence = _BANDIT_CONFIDENCE.get(raw_confidence.upper())
+
         if severity is None or confidence is None:
-            output_issues.append(issue("finding_validation_rejected", "A tool entry was rejected."))
+            output_issues.append(
+                issue("finding_validation_rejected", "A tool entry was rejected.")
+            )
             continue
+
         snippet = entry.get("code")
-        excerpt = redact_text(snippet, limits.evidence_excerpt_chars) if isinstance(snippet, str) else ""
+        excerpt = (
+            redact_text(snippet, limits.evidence_excerpt_chars)
+            if isinstance(snippet, str)
+            else ""
+        )
+
         if not excerpt:
             excerpt = _excerpt(source, line_number, limits.evidence_excerpt_chars)
+
         try:
             findings.append(
                 RawFinding(
@@ -352,17 +409,23 @@ def normalize_bandit_json(
                 )
             )
         except ValueError:
-            output_issues.append(issue("finding_validation_rejected", "A tool entry was rejected."))
+            output_issues.append(
+                issue("finding_validation_rejected", "A tool entry was rejected.")
+            )
+
     return findings, output_issues
 
 
 def _parse_json(result: ToolInvocationResult) -> Any:
     if not result.ok:
         raise StaticAnalysisError(message="A static analyzer execution failed.")
+
     try:
         return json.loads(result.stdout.decode("utf-8", errors="replace"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise StaticAnalysisError(message="A static analyzer returned invalid output.") from exc
+        raise StaticAnalysisError(
+            message="A static analyzer returned invalid output."
+        ) from exc
 
 
 def _ruff_argv(config: StaticToolConfig, file_path: str) -> list[str]:
@@ -397,7 +460,10 @@ def _bandit_argv(config: StaticToolConfig) -> list[str]:
     ]
 
 
-def _append_issue_once(issues: list[AnalysisIssue], candidate: AnalysisIssue) -> None:
+def _append_issue_once(
+    issues: list[AnalysisIssue],
+    candidate: AnalysisIssue,
+) -> None:
     if all(existing.code != candidate.code for existing in issues):
         issues.append(candidate)
 
@@ -424,6 +490,7 @@ class StaticAnalysisService:
             for file in input_data.files
             if file.understanding.parse_status == "parsed"
         ]
+
         if not eligible:
             return StaticAnalysisResult(
                 ruff_ok=True,
@@ -441,6 +508,7 @@ class StaticAnalysisService:
         def run_one(tool: str, bound_file: Any) -> None:
             try:
                 remaining = max(0, int(deadline - time.monotonic()))
+
                 if remaining <= 0:
                     with lock:
                         outcomes[tool] = False
@@ -453,18 +521,28 @@ class StaticAnalysisService:
                             ),
                         )
                     return
+
                 if tool == "ruff":
-                    argv = _ruff_argv(self.config.static, bound_file.file_path)
+                    argv = _ruff_argv(
+                        self.config.static,
+                        bound_file.file_path,
+                    )
                 else:
                     argv = _bandit_argv(self.config.static)
+
                 try:
                     result = _invoke_tool(
                         argv,
                         bound_file.source_content,
-                        min(remaining, self.config.static.tool_timeout_seconds),
+                        min(
+                            remaining,
+                            self.config.static.tool_timeout_seconds,
+                        ),
                         self.config.static.output_limit_bytes,
                     )
+
                     payload = _parse_json(result)
+
                     if tool == "ruff":
                         tool_findings, tool_issues = normalize_ruff_json(
                             payload,
@@ -479,10 +557,12 @@ class StaticAnalysisService:
                             bound_file.source_content,
                             self.config.limits,
                         )
+
                     with lock:
                         findings.extend(tool_findings)
                         for item in tool_issues:
                             _append_issue_once(issues, item)
+
                 except (StaticAnalysisError, OSError):
                     with lock:
                         outcomes[tool] = False
@@ -494,7 +574,10 @@ class StaticAnalysisService:
                                 source=tool,  # type: ignore[arg-type]
                             ),
                         )
-            except Exception:
+
+            # This is the worker's final safety boundary. Unexpected errors
+            # must not escape the worker or expose internal exception details.
+            except Exception:  # noqa: BLE001
                 with lock:
                     outcomes[tool] = False
                     _append_issue_once(
@@ -505,18 +588,30 @@ class StaticAnalysisService:
                             source=tool,  # type: ignore[arg-type]
                         ),
                     )
+
                 logger.warning("static analysis worker failed safely")
 
-        tasks = [(tool, bound_file) for bound_file in eligible for tool in ("ruff", "bandit")]
+        tasks = [
+            (tool, bound_file) for bound_file in eligible for tool in ("ruff", "bandit")
+        ]
+
         future_tools: dict[Future[None], str] = {}
-        with ThreadPoolExecutor(max_workers=self.config.static.max_concurrency) as executor:
+
+        with ThreadPoolExecutor(
+            max_workers=self.config.static.max_concurrency
+        ) as executor:
             for tool, bound_file in tasks:
                 future_tools[executor.submit(run_one, tool, bound_file)] = tool
+
             for future in as_completed(future_tools):
                 tool = future_tools[future]
+
                 try:
                     future.result()
-                except Exception:
+
+                # Defensive boundary for failures raised outside run_one's
+                # own handler, including unexpected future-level failures.
+                except Exception:  # noqa: BLE001
                     with lock:
                         outcomes[tool] = False
                         _append_issue_once(
@@ -527,6 +622,7 @@ class StaticAnalysisService:
                                 source=tool,  # type: ignore[arg-type]
                             ),
                         )
+
                     logger.warning("static analysis worker failed safely")
 
         findings.sort(
@@ -537,11 +633,15 @@ class StaticAnalysisService:
                 item.source,
             )
         )
+
         if len(findings) > self.config.limits.max_raw_findings:
             findings = findings[: self.config.limits.max_raw_findings]
             _append_issue_once(
                 issues,
-                issue("finding_limit_exceeded", "Raw tool output was limited by policy."),
+                issue(
+                    "finding_limit_exceeded",
+                    "Raw tool output was limited by policy.",
+                ),
             )
 
         return StaticAnalysisResult(

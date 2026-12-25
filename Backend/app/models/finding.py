@@ -1,12 +1,11 @@
-
 from sqlalchemy import (
-    String,
     DateTime,
     ForeignKey,
-    Text,
-    Integer,
-    func,
     Index,
+    Integer,
+    String,
+    Text,
+    func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -24,15 +23,11 @@ class Finding(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
 
     analysis_id: Mapped[str] = mapped_column(
-        String(36),
-        ForeignKey("analysis_runs.id"),
-        nullable=False
+        String(36), ForeignKey("analysis_runs.id"), nullable=False
     )
 
     repository_id: Mapped[str] = mapped_column(
-        String(36),
-        ForeignKey("repositories.id"),
-        nullable=False
+        String(36), ForeignKey("repositories.id"), nullable=False
     )
 
     rule_id: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -46,7 +41,5 @@ class Finding(Base):
     status: Mapped[str] = mapped_column(String(30), nullable=False)
 
     created_at: Mapped[DateTime] = mapped_column(
-        DateTime,
-        server_default=func.now(),
-        nullable=False
+        DateTime, server_default=func.now(), nullable=False
     )

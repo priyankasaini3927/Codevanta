@@ -28,17 +28,17 @@ can leave a partially expanded schema. The online path inspects the current
 schema and is re-runnable after a partial failure. The downgrade refuses to drop
 job classification while executable jobs exist.
 """
-from typing import Sequence, Union
 
-from alembic import op
+from collections.abc import Sequence
+
 import sqlalchemy as sa
-
+from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = "c1f2a3b4d5e6"
-down_revision: Union[str, Sequence[str], None] = "b7c9e1f4a2d8"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | Sequence[str] | None = "b7c9e1f4a2d8"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 _CHECK_CONSTRAINT = "ck_jobs_kind_type_status"
 
@@ -74,7 +74,10 @@ def _is_offline() -> bool:
 def _columns(table: str) -> dict[str, dict] | None:
     if _is_offline():
         return None
-    return {column["name"]: column for column in sa.inspect(op.get_bind()).get_columns(table)}
+    return {
+        column["name"]: column
+        for column in sa.inspect(op.get_bind()).get_columns(table)
+    }
 
 
 def _check_constraints(table: str) -> set[str] | None:
@@ -95,9 +98,11 @@ def _guard_no_executable_jobs() -> None:
     columns = _columns("jobs")
     if columns is None or "job_kind" not in columns:
         return
-    count = op.get_bind().execute(
-        sa.text("SELECT COUNT(*) FROM jobs WHERE job_kind = 'executable'")
-    ).scalar_one()
+    count = (
+        op.get_bind()
+        .execute(sa.text("SELECT COUNT(*) FROM jobs WHERE job_kind = 'executable'"))
+        .scalar_one()
+    )
     if count:
         raise RuntimeError(
             "Refusing to downgrade the job lifecycle foundation: "
@@ -127,11 +132,16 @@ def upgrade() -> None:
                 server_default=sa.text("'marker'"),
             ),
         )
-    elif columns["job_kind"].get("nullable") or columns["job_kind"].get("default") is None:
+    elif (
+        columns["job_kind"].get("nullable")
+        or columns["job_kind"].get("default") is None
+    ):
         # Recovery from a partial apply of the earlier nullable/backfill form:
         # classify NULLs, then enforce NOT NULL with the temporary default so
         # old writers remain able to insert during the compatibility window.
-        op.execute(sa.text("UPDATE jobs SET job_kind = 'marker' WHERE job_kind IS NULL"))
+        op.execute(
+            sa.text("UPDATE jobs SET job_kind = 'marker' WHERE job_kind IS NULL")
+        )
         op.alter_column(
             "jobs",
             "job_kind",

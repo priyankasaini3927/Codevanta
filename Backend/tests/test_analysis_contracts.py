@@ -16,11 +16,11 @@ from app.schemas.repository_code import (
     RepositorySourceFile,
     SkippedRepositoryFile,
 )
+from app.services import finding_pipeline as finding_pipeline_module
 from app.services.analysis_input_service import (
     AnalysisInputError,
     bind_analysis_input,
 )
-from app.services import finding_pipeline as finding_pipeline_module
 from app.services.code_understanding_service import CodeUnderstandingService
 from app.services.finding_pipeline import (
     compute_fingerprint,
@@ -52,9 +52,7 @@ def make_source_file(
         file_name=PurePosixPath(path).name,
         file_extension=PurePosixPath(path).suffix,
         detected_language="Python",
-        file_size=(
-            len(normalized.encode("utf-8")) if file_size is None else file_size
-        ),
+        file_size=(len(normalized.encode("utf-8")) if file_size is None else file_size),
         source_content=normalized,
         directory_hierarchy=list(PurePosixPath(path).parts[:-1]),
     )
@@ -308,7 +306,7 @@ def test_redaction_preserves_unrelated_surrounding_text() -> None:
     [
         (
             r'password = "correct \" horse battery staple"',
-            r'correct \" horse battery staple',
+            r"correct \" horse battery staple",
             None,
         ),
         (
@@ -331,7 +329,7 @@ def test_redaction_preserves_unrelated_surrounding_text() -> None:
             "api_key =",
         ),
         (
-            'password="fine secret"; api_key=\'another secret\', host=example.com',
+            "password=\"fine secret\"; api_key='another secret', host=example.com",
             "another secret",
             "host=example.com",
         ),
@@ -440,7 +438,9 @@ def test_redaction_preserves_ordinary_prose_and_unrelated_json(text: str) -> Non
         finding_pipeline_module._MAX_VALUE_SCAN_CHARS + 100,
     ],
 )
-def test_redaction_fails_closed_at_parenthesized_scan_boundary(value_chars: int) -> None:
+def test_redaction_fails_closed_at_parenthesized_scan_boundary(
+    value_chars: int,
+) -> None:
     secret = "A" * value_chars
     text = f"password=({secret})\nhost=example.com"
 
@@ -474,7 +474,7 @@ def test_redaction_fails_closed_at_parenthesized_scan_boundary(value_chars: int)
             "host=example.com",
         ),
         (
-            "password=(\"first \\\"quoted\\\"\nsecond\"), host=example.com",
+            'password=("first \\"quoted\\"\nsecond"), host=example.com',
             ("first", "quoted", "second"),
             "host=example.com",
         ),
@@ -499,8 +499,10 @@ def test_redaction_fails_closed_at_parenthesized_scan_boundary(value_chars: int)
             None,
         ),
         (
-            "api_key=\"first secret\"; password=(supersecret\n123456), "
-            "token='third secret', host=example.com",
+            (
+                'api_key="first secret"; password=(supersecret\n123456), '
+                "token='third secret', host=example.com"
+            ),
             ("first secret", "supersecret", "123456", "third secret"),
             "host=example.com",
         ),
@@ -526,7 +528,16 @@ def test_short_truncation_never_exposes_multiline_secret_fragments(limit: int) -
     redacted = redact_text(text, limit)
 
     assert len(redacted) <= limit
-    for fragment in ("supersecret", "supers", "secret", "cret", "123456", "23456", "456", "6"):
+    for fragment in (
+        "supersecret",
+        "supers",
+        "secret",
+        "cret",
+        "123456",
+        "23456",
+        "456",
+        "6",
+    ):
         assert fragment not in redacted
 
 
@@ -647,8 +658,10 @@ def _assembled_boundary_text(
             "host=example.com",
         ),
         (
-            "api_key=\"first secret\"; password=(supersecret\n123456), "
-            "token='third secret', host=example.com",
+            (
+                'api_key="first secret"; password=(supersecret\n123456), '
+                "token='third secret', host=example.com"
+            ),
             ("first secret", "supersecret", "123456", "third secret"),
             "host=example.com",
         ),
@@ -702,7 +715,10 @@ def test_golden_fingerprint_vector_is_stable() -> None:
         "correctness",
         '["symbol","mod.check","function"]',
     )
-    assert fingerprint == "4f28918fa0e5a0b331d264c6dbf7896147d6f830d3d6891ffba12a02a701f2d2"
+    assert (
+        fingerprint
+        == "4f28918fa0e5a0b331d264c6dbf7896147d6f830d3d6891ffba12a02a701f2d2"
+    )
 
 
 def test_fingerprint_is_stable_across_commits() -> None:

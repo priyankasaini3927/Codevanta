@@ -138,7 +138,9 @@ class _AbandonmentRecorder:
 
 
 class _ResultHandler:
-    def __init__(self, *, result: JobExecutionResult | None = None, record: dict | None = None) -> None:
+    def __init__(
+        self, *, result: JobExecutionResult | None = None, record: dict | None = None
+    ) -> None:
         self.job_type = "analysis_run"
         self.result = result or JobExecutionResult(outcome=JobOutcome.SUCCEEDED)
         self.record = record if record is not None else {}
@@ -230,7 +232,9 @@ def _make_job(
 
 
 def _seed_job(engine, job: Job) -> None:
-    with sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)() as session:
+    with sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )() as session:
         session.add(job)
         session.commit()
 
@@ -276,12 +280,18 @@ def test_validate_timeout_seconds_rejects_invalid_values(value: object) -> None:
 
 
 @pytest.mark.parametrize("value", [0.001, 1, 10.5, 299.999])
-def test_validate_timeout_seconds_accepts_values_strictly_below_lease(value: float) -> None:
+def test_validate_timeout_seconds_accepts_values_strictly_below_lease(
+    value: float,
+) -> None:
     assert validate_timeout_seconds(value, lease_seconds=300) == float(value)
 
 
-@pytest.mark.parametrize("lease_seconds", [0, -1, True, False, float("nan"), float("inf"), "300"])
-def test_validate_timeout_seconds_rejects_invalid_lease_duration(lease_seconds: object) -> None:
+@pytest.mark.parametrize(
+    "lease_seconds", [0, -1, True, False, float("nan"), float("inf"), "300"]
+)
+def test_validate_timeout_seconds_rejects_invalid_lease_duration(
+    lease_seconds: object,
+) -> None:
     with pytest.raises(ValueError):
         validate_timeout_seconds(1, lease_seconds=lease_seconds)
 
@@ -290,7 +300,9 @@ def test_validate_timeout_seconds_rejects_invalid_lease_duration(lease_seconds: 
     "timeout_seconds",
     [0, -1, True, False, "1", None, float("nan"), float("inf"), 300, 301],
 )
-def test_run_handler_rejects_invalid_timeout_before_starting_handler(timeout_seconds: object) -> None:
+def test_run_handler_rejects_invalid_timeout_before_starting_handler(
+    timeout_seconds: object,
+) -> None:
     handler = _ResultHandler()
 
     with pytest.raises(ValueError):
@@ -314,17 +326,37 @@ def test_run_handler_rejects_invalid_contract_inputs_before_starting_handler() -
     with pytest.raises(ValueError):
         run_handler_with_timeout(object(), _context(), timeout_seconds=1)
     with pytest.raises(ValueError):
-        run_handler_with_timeout(_ResultHandler(), _context(job=_claimed_job(job_type="repo_snapshot_sync")), timeout_seconds=1)
+        run_handler_with_timeout(
+            _ResultHandler(),
+            _context(job=_claimed_job(job_type="repo_snapshot_sync")),
+            timeout_seconds=1,
+        )
     with pytest.raises(ValueError):
-        run_handler_with_timeout(handler, _context(), timeout_seconds=1, monotonic="not-callable")  # type: ignore[arg-type]
+        run_handler_with_timeout(
+            handler, _context(), timeout_seconds=1, monotonic="not-callable"
+        )  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        run_handler_with_timeout(handler, _context(), timeout_seconds=1, monotonic=_scripted_clock(float("nan")))
+        run_handler_with_timeout(
+            handler,
+            _context(),
+            timeout_seconds=1,
+            monotonic=_scripted_clock(float("nan")),
+        )
     with pytest.raises(ValueError):
-        run_handler_with_timeout(handler, _context(), timeout_seconds=1, monotonic=_scripted_clock(100.0, float("inf")))
+        run_handler_with_timeout(
+            handler,
+            _context(),
+            timeout_seconds=1,
+            monotonic=_scripted_clock(100.0, float("inf")),
+        )
     with pytest.raises(ValueError):
-        run_handler_with_timeout(handler, _context(), timeout_seconds=1, on_abandoned=object())  # type: ignore[arg-type]
+        run_handler_with_timeout(
+            handler, _context(), timeout_seconds=1, on_abandoned=object()
+        )  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        run_handler_with_timeout(handler, _context(), timeout_seconds=1, event_factory="not-callable")  # type: ignore[arg-type]
+        run_handler_with_timeout(
+            handler, _context(), timeout_seconds=1, event_factory="not-callable"
+        )  # type: ignore[arg-type]
 
     assert handler.calls == 0
 
@@ -418,7 +450,9 @@ def test_handler_exception_before_deadline_propagates(error: Exception) -> None:
     assert abandoned == []
 
 
-def test_handler_raised_future_timeout_error_is_not_converted_to_deadline_timeout() -> None:
+def test_handler_raised_future_timeout_error_is_not_converted_to_deadline_timeout() -> (
+    None
+):
     original = FutureTimeoutError("handler-level wait expired")
     original.code = "upstream_timeout"  # type: ignore[attr-defined]
 
@@ -446,7 +480,9 @@ def test_handler_raised_future_timeout_error_is_not_converted_to_deadline_timeou
     assert abandoned.reports == []
 
 
-def test_deadline_timeout_wins_when_handler_completes_immediately_after_wait_expires() -> None:
+def test_deadline_timeout_wins_when_handler_completes_immediately_after_wait_expires() -> (
+    None
+):
     release = threading.Event()
     started = threading.Event()
     finished = threading.Event()
@@ -737,7 +773,9 @@ def test_reporting_thread_failure_does_not_replace_timeout(failure_mode: str) ->
 
     try:
         with (
-            patch.object(timeout_module.threading, "Thread", side_effect=_thread_factory),
+            patch.object(
+                timeout_module.threading, "Thread", side_effect=_thread_factory
+            ),
             pytest.raises(RetryableJobError) as caught,
         ):
             run_handler_with_timeout(
@@ -771,7 +809,9 @@ def test_abandonment_callback_blocking_does_not_block_timeout_caller() -> None:
         callback_started.set()
         try:
             if not release_callback.wait(timeout=_TEST_EVENT_TIMEOUT):
-                raise AssertionError("abandonment callback was never released by the test")
+                raise AssertionError(
+                    "abandonment callback was never released by the test"
+                )
             calls.append(report)
         finally:
             callback_done.set()
@@ -928,7 +968,9 @@ def test_timeout_failure_request_reuses_contract_validators() -> None:
         build_timeout_failure_request(object(), now=NOW)  # type: ignore[arg-type]
 
 
-def test_timeout_failure_integration_records_retryable_failure(engine, db: Session) -> None:
+def test_timeout_failure_integration_records_retryable_failure(
+    engine, db: Session
+) -> None:
     _seed_job(engine, _make_job(attempts=1, max_attempts=3))
     context = _context()
     release = threading.Event()
@@ -953,7 +995,9 @@ def test_timeout_failure_integration_records_retryable_failure(engine, db: Sessi
 
     statements: list[str] = []
 
-    def _before_cursor_execute(_conn, _cursor, statement, _params, _context, _many) -> None:
+    def _before_cursor_execute(
+        _conn, _cursor, statement, _params, _context, _many
+    ) -> None:
         sql = str(statement).lstrip().upper()
         if sql.startswith(("UPDATE", "INSERT", "DELETE")):
             statements.append(sql)
@@ -1034,7 +1078,9 @@ def test_timeout_failure_propagates_lease_loss(
     lease_token: str | None,
     lease_expires_at: datetime,
 ) -> None:
-    _seed_job(engine, _make_job(lease_token=lease_token, lease_expires_at=lease_expires_at))
+    _seed_job(
+        engine, _make_job(lease_token=lease_token, lease_expires_at=lease_expires_at)
+    )
     request = build_timeout_failure_request(_context(), now=NOW)
 
     with (

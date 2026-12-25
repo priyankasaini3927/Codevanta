@@ -1,4 +1,4 @@
-﻿"""Worker execution contracts.
+"""Worker execution contracts.
 
 These are internal runtime contracts for the future MySQL-backed single-process
 worker. They define typed, validated handoff objects between claim/runtime code
@@ -293,8 +293,12 @@ class JobExecutionResult:
         if not isinstance(self.outcome, JobOutcome):
             _invalid("outcome must be a JobOutcome")
         object.__setattr__(self, "error_code", _validate_error_code(self.error_code))
-        object.__setattr__(self, "error_message", _validate_error_message(self.error_message))
-        if self.failure_class is not None and not isinstance(self.failure_class, JobFailureClass):
+        object.__setattr__(
+            self, "error_message", _validate_error_message(self.error_message)
+        )
+        if self.failure_class is not None and not isinstance(
+            self.failure_class, JobFailureClass
+        ):
             _invalid("failure_class must be a JobFailureClass")
 
         if self.outcome == JobOutcome.SUCCEEDED:

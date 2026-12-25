@@ -1,4 +1,4 @@
-﻿"""Opt-in real MySQL integration tests for executable job discovery.
+"""Opt-in real MySQL integration tests for executable job discovery.
 
 These tests never fall back to the application database. They run only when
 ``CODEVANTA_TEST_MYSQL_URL`` names an explicitly isolated
@@ -14,6 +14,9 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import event, func, select, text
+from sqlalchemy.orm import Session, sessionmaker
+
 from app.core.job_lifecycle import (
     JOB_KIND_MARKER,
     JOB_STATUS_CANCELLED,
@@ -28,8 +31,6 @@ from app.core.job_lifecycle import (
 )
 from app.models.job import Job
 from app.worker.discovery import discover_executable_jobs
-from sqlalchemy import event, func, select, text
-from sqlalchemy.orm import Session, sessionmaker
 from tests.mysql_test_support import (
     create_scratch_engine,
     mysql_scratch_url,
@@ -138,7 +139,9 @@ def _make_marker_job(
     )
 
 
-def test_discover_mysql_returns_eligible_jobs_in_deterministic_order(mysql_engine) -> None:
+def test_discover_mysql_returns_eligible_jobs_in_deterministic_order(
+    mysql_engine,
+) -> None:
     now = datetime(2026, 1, 1, 0, 1, 0)
     with _session_factory(mysql_engine)() as session:
         _assert_mysql_utc_session(session)
@@ -326,7 +329,9 @@ def test_discover_mysql_is_read_only_and_does_not_emit_writes(mysql_engine) -> N
 
     statements: list[str] = []
 
-    def before_cursor_execute(_conn, _cursor, statement, _parameters, _context, _executemany):
+    def before_cursor_execute(
+        _conn, _cursor, statement, _parameters, _context, _executemany
+    ):
         statements.append(str(statement).lstrip().upper())
 
     event.listen(mysql_engine, "before_cursor_execute", before_cursor_execute)

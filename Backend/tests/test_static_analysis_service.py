@@ -10,7 +10,12 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from app.core.analysis_config import AIProviderConfig, AnalysisConfig, AnalysisLimits, StaticToolConfig
+from app.core.analysis_config import (
+    AIProviderConfig,
+    AnalysisConfig,
+    AnalysisLimits,
+    StaticToolConfig,
+)
 from app.schemas.analysis import RawFinding
 from app.services import finding_pipeline as finding_pipeline_module
 from app.services import static_analysis_service as static_module
@@ -217,7 +222,10 @@ def test_normalize_bandit_json_redacts_tool_code_snippets() -> None:
     assert finding.source == "bandit"
     assert finding.severity == "medium"
     assert finding.confidence == "high"
-    assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in finding.evidence_excerpt_redacted
+    assert (
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        not in finding.evidence_excerpt_redacted
+    )
 
 
 def test_normalize_bandit_json_redacts_triple_quoted_code_snippets() -> None:
@@ -261,7 +269,7 @@ def test_normalize_bandit_json_redacts_triple_quoted_code_snippets() -> None:
             ("outer", "inner", "tail"),
         ),
         (
-            'password=("first \\\"quoted\\\"\nsecond"), host=example.com',
+            'password=("first \\"quoted\\"\nsecond"), host=example.com',
             ("first", "quoted", "second"),
         ),
     ],
@@ -424,7 +432,9 @@ def test_bounded_reader_caps_output_and_signals_overflow() -> None:
     assert overflow.is_set()
 
 
-def test_invoke_tool_uses_fixed_argv_no_shell_and_safe_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_invoke_tool_uses_fixed_argv_no_shell_and_safe_cwd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     captured: dict[str, object] = {}
 
     def fake_popen(argv: list[str], **kwargs: object) -> FakeProcess:
@@ -526,10 +536,14 @@ class RecordingPersistence:
         self.completed: list[Any] = []
         self.failed: list[Any] = []
 
-    def persist_completed_result(self, result: Any, trigger_type: str, started_at: Any) -> None:
+    def persist_completed_result(
+        self, result: Any, trigger_type: str, started_at: Any
+    ) -> None:
         self.completed.append(result)
 
-    def persist_failed_result(self, result: Any, trigger_type: str, started_at: Any) -> None:
+    def persist_failed_result(
+        self, result: Any, trigger_type: str, started_at: Any
+    ) -> None:
         self.failed.append(result)
 
 

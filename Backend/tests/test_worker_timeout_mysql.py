@@ -12,6 +12,10 @@ import threading
 from datetime import datetime, timedelta
 
 import pytest
+from sqlalchemy import select
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.orm import Session, sessionmaker
+
 from app.core.config import Settings
 from app.core.job_lifecycle import (
     JOB_KIND_EXECUTABLE,
@@ -36,9 +40,6 @@ from app.worker.timeout import (
     build_timeout_failure_request,
     run_handler_with_timeout,
 )
-from sqlalchemy import select
-from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.orm import Session, sessionmaker
 from tests.mysql_test_support import (
     create_scratch_engine,
     mysql_scratch_url,
@@ -200,7 +201,7 @@ def test_timeout_mysql_failure_fences_late_handler_completion(
     started = threading.Event()
     handler = _BlockingHandler(release=release, started=started)
     context = _context()
-    monotonic=lambda: 0.0
+
     try:
         with pytest.raises(RetryableJobError) as caught:
             run_handler_with_timeout(

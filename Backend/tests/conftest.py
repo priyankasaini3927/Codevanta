@@ -21,8 +21,8 @@ os.environ["APP_ENV"] = "development"
 os.environ["DEBUG"] = "false"
 os.environ["SQL_ECHO"] = "false"
 
-from app.core.config import Settings  # noqa: E402
-from app.main import create_app  # noqa: E402
+from app.core.config import Settings
+from app.main import create_app
 
 
 @pytest.fixture

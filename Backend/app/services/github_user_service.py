@@ -64,7 +64,6 @@ class GitHubUserService:
 
     # --- public API ---
 
-
     def list_user_installation_ids(self, user: User) -> set[int]:
         """Return all GitHub App installations accessible to this user."""
         try:
@@ -96,6 +95,7 @@ class GitHubUserService:
 
         if installation_id not in installation_ids:
             raise InstallationSetupError()
+
     def _user_access_token(self, user: User) -> str:
         token = self.db.scalar(
             select(GitHubOAuthToken)
@@ -128,10 +128,7 @@ class GitHubUserService:
 
         if not refresh_token_encrypted:
             raise InstallationSetupError()
-        if (
-            refresh_token_expires_at is not None
-            and refresh_token_expires_at <= now
-        ):
+        if refresh_token_expires_at is not None and refresh_token_expires_at <= now:
             raise InstallationSetupError()
 
         try:
@@ -170,9 +167,7 @@ class GitHubUserService:
                 payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
             self.db.rollback()
-            logger.warning(
-                "GitHub user token refresh failed: %s", type(exc).__name__
-            )
+            logger.warning("GitHub user token refresh failed: %s", type(exc).__name__)
             raise InstallationSetupError() from None
 
         try:
@@ -271,11 +266,7 @@ class GitHubUserService:
     @staticmethod
     def _required_token_string(payload: dict[str, Any], key: str) -> str:
         value = payload.get(key)
-        if (
-            not isinstance(value, str)
-            or not value.strip()
-            or value != value.strip()
-        ):
+        if not isinstance(value, str) or not value.strip() or value != value.strip():
             raise InstallationSetupError()
         return value
 
@@ -410,7 +401,9 @@ class GitHubUserService:
     ) -> httpx.URL | None:
         if link_header is None or not link_header.strip():
             return None
-        segments = [segment.strip() for segment in link_header.split(",") if segment.strip()]
+        segments = [
+            segment.strip() for segment in link_header.split(",") if segment.strip()
+        ]
         if not segments:
             raise InstallationSetupError()
 

@@ -1,6 +1,13 @@
 from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.dialects import mysql
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateTable
+
 from app.core.job_lifecycle import (
     EXECUTABLE_JOB_STATUSES,
     EXECUTABLE_JOB_TYPES,
@@ -35,12 +42,6 @@ from app.core.job_lifecycle import (
     validate_job_status_for_kind,
 )
 from app.models.job import Job
-from sqlalchemy import create_engine, select
-from sqlalchemy.dialects import mysql
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
-from sqlalchemy.schema import CreateTable
 
 
 def test_job_kind_and_status_constants_are_consistent() -> None:

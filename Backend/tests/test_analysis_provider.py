@@ -14,7 +14,12 @@ from app.core.analysis_config import (
     AnalysisLimits,
     StaticToolConfig,
 )
-from app.schemas.analysis import ProviderCandidate, ProviderFindingsEnvelope, ProviderResult, RawFinding
+from app.schemas.analysis import (
+    ProviderCandidate,
+    ProviderFindingsEnvelope,
+    ProviderResult,
+    RawFinding,
+)
 from app.schemas.repository_code import RepositoryCodeSnapshot, RepositorySourceFile
 from app.services import code_analysis_service as orchestration_module
 from app.services.ai_provider import AIProvider, NoopProvider
@@ -93,7 +98,9 @@ class FakeProvider(AIProvider):
     model = "fake-v1"
     requires_context = False
 
-    def __init__(self, candidates: list[RawFinding], *, unavailable: bool = False) -> None:
+    def __init__(
+        self, candidates: list[RawFinding], *, unavailable: bool = False
+    ) -> None:
         self.candidates = candidates
         self.unavailable = unavailable
         self.calls = 0
@@ -118,10 +125,14 @@ class RecordingPersistence:
         self.completed: list[Any] = []
         self.failed: list[Any] = []
 
-    def persist_completed_result(self, result: Any, trigger_type: str, started_at: Any) -> None:
+    def persist_completed_result(
+        self, result: Any, trigger_type: str, started_at: Any
+    ) -> None:
         self.completed.append((result, trigger_type, started_at))
 
-    def persist_failed_result(self, result: Any, trigger_type: str, started_at: Any) -> None:
+    def persist_failed_result(
+        self, result: Any, trigger_type: str, started_at: Any
+    ) -> None:
         self.failed.append((result, trigger_type, started_at))
 
 
@@ -190,7 +201,9 @@ def test_noop_orchestration_skips_context_construction(
     def forbidden_context(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("noop provider must not build prompt context")
 
-    monkeypatch.setattr(orchestration_module, "build_minimal_context", forbidden_context)
+    monkeypatch.setattr(
+        orchestration_module, "build_minimal_context", forbidden_context
+    )
     service, static, persistence = build_service(
         static_result=StaticAnalysisResult(True, True, [], [])
     )

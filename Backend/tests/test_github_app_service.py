@@ -25,7 +25,9 @@ def write_private_key(tmp_path) -> tuple[str, rsa.RSAPrivateKey]:
     return str(key_path), private_key
 
 
-def make_settings(key_path: str, *, app_id: str = "12345", api_base: str = "https://api.github.com") -> Settings:
+def make_settings(
+    key_path: str, *, app_id: str = "12345", api_base: str = "https://api.github.com"
+) -> Settings:
     return Settings(
         GITHUB_APP_ID=app_id,
         GITHUB_APP_PRIVATE_KEY_PATH=key_path,
@@ -90,7 +92,9 @@ def test_app_jwt_requires_app_id_and_key_path(tmp_path) -> None:
 
 @pytest.fixture
 def valid_token_payload() -> dict:
-    expires_at = (datetime.now(UTC) + timedelta(minutes=55)).isoformat().replace("+00:00", "Z")
+    expires_at = (
+        (datetime.now(UTC) + timedelta(minutes=55)).isoformat().replace("+00:00", "Z")
+    )
     return {"token": "ghs-test-installation-token", "expires_at": expires_at}
 
 
@@ -159,9 +163,7 @@ def test_installation_token_exchange_rejects_invalid_provider_response(
     service = GitHubAppService(
         make_settings(key_path),
         http_client_factory=lambda: httpx.Client(
-            transport=httpx.MockTransport(
-                lambda _: httpx.Response(201, json=payload)
-            ),
+            transport=httpx.MockTransport(lambda _: httpx.Response(201, json=payload)),
             timeout=httpx.Timeout(1.0),
             follow_redirects=False,
         ),

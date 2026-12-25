@@ -1,4 +1,3 @@
-
 """Deterministic tests for graceful worker shutdown coordination."""
 
 from __future__ import annotations
@@ -7,6 +6,7 @@ import threading
 from unittest.mock import patch
 
 import pytest
+
 from app.worker import shutdown as shutdown_module
 from app.worker.shutdown import ShutdownCoordinator
 
@@ -266,10 +266,7 @@ def test_concurrent_admission_and_shutdown_are_atomic() -> None:
         if admitted:
             coordinator.release()
 
-    workers = [
-        threading.Thread(target=attempt_admission)
-        for _ in range(2)
-    ]
+    workers = [threading.Thread(target=attempt_admission) for _ in range(2)]
 
     for worker in workers:
         worker.start()
@@ -289,7 +286,9 @@ def test_concurrent_admission_and_shutdown_are_atomic() -> None:
     assert coordinator.wait_for_active(0) is True
 
 
-def test_admission_race_preserves_pre_admitted_slot_and_rejects_late_admission() -> None:
+def test_admission_race_preserves_pre_admitted_slot_and_rejects_late_admission() -> (
+    None
+):
     coordinator = ShutdownCoordinator()
     assert coordinator.try_acquire() is True
     assert coordinator.try_acquire() is True

@@ -52,7 +52,11 @@ def generate_csrf_token(session_token: str, encryption_key: str) -> str:
 
 def verify_csrf_token(token: str, session_token: str, encryption_key: str) -> bool:
     """Verify token syntax, signature, and binding to the supplied session."""
-    if not isinstance(token, str) or not isinstance(session_token, str) or not session_token:
+    if (
+        not isinstance(token, str)
+        or not isinstance(session_token, str)
+        or not session_token
+    ):
         return False
     parts = token.split(".")
     if len(parts) != 3:
@@ -61,7 +65,11 @@ def verify_csrf_token(token: str, session_token: str, encryption_key: str) -> bo
     if (
         version != "v1"
         or len(nonce) != 43
-        or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for character in nonce)
+        or any(
+            character
+            not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+            for character in nonce
+        )
         or len(signature) != 64
         or any(character not in "0123456789abcdef" for character in signature)
     ):
@@ -73,17 +81,25 @@ def verify_csrf_token(token: str, session_token: str, encryption_key: str) -> bo
     return hmac.compare_digest(signature, expected_signature)
 
 
-def verify_github_webhook_signature(body: bytes, signature_header: str, secret: str) -> bool:
+def verify_github_webhook_signature(
+    body: bytes, signature_header: str, secret: str
+) -> bool:
     """Verify a GitHub X-Hub-Signature-256 header over the exact raw body.
 
     Constant-time comparison; malformed headers or a missing secret fail
     closed. Neither the secret nor the expected signature is exposed.
     """
-    if not isinstance(body, (bytes, bytearray)) or not secret or not isinstance(secret, str):
+    if (
+        not isinstance(body, (bytes, bytearray))
+        or not secret
+        or not isinstance(secret, str)
+    ):
         return False
-    if not isinstance(signature_header, str) or not signature_header.startswith("sha256="):
+    if not isinstance(signature_header, str) or not signature_header.startswith(
+        "sha256="
+    ):
         return False
-    provided = signature_header[len("sha256="):]
+    provided = signature_header[len("sha256=") :]
     if len(provided) != 64 or any(c not in "0123456789abcdefABCDEF" for c in provided):
         return False
     expected = hmac.new(secret.encode("utf-8"), bytes(body), hashlib.sha256).hexdigest()

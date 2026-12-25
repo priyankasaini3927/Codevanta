@@ -20,8 +20,8 @@ from app.schemas.code_understanding import (
     ERROR_ISSUE_CODES,
     MAX_EXPRESSION_LENGTH,
     VARIABLE_DEFINITION_KINDS,
-    ParseIssue,
     ParsedPythonModule,
+    ParseIssue,
     RepositoryCodeUnderstanding,
     RepositorySourceUnderstanding,
     SkippedUnderstandingFile,
@@ -33,6 +33,7 @@ from app.schemas.repository_code import (
     validate_commit_sha,
     validate_repository_id,
 )
+
 
 @dataclass(frozen=True)
 class CodeUnderstandingConfig:
@@ -51,7 +52,7 @@ class CodeUnderstandingConfig:
 
     def __post_init__(self) -> None:
         if not isinstance(self.supported_extensions, frozenset):
-            raise ValueError("supported_extensions must be a frozenset")
+            raise TypeError("supported_extensions must be a frozenset")
         if not self.supported_extensions:
             raise ValueError("supported_extensions must not be empty")
         for extension in self.supported_extensions:
@@ -132,7 +133,10 @@ class CodeUnderstandingService:
             result = self._understand_file(source_file)
             if result.module is not None:
                 symbols = self._symbols_for(source_file, result.module)
-                if len(all_symbols) + len(symbols) > self.config.max_symbols_per_repository:
+                if (
+                    len(all_symbols) + len(symbols)
+                    > self.config.max_symbols_per_repository
+                ):
                     issue = ParseIssue(
                         code="symbol_limit_exceeded",
                         message="The repository exceeds the configured symbol limit.",
@@ -172,7 +176,10 @@ class CodeUnderstandingService:
         total_input_files = len(files) + len(day5_skips)
         skipped_file_count = skipped_in_files + len(day5_skips)
 
-        if parsed_file_count + skipped_file_count + error_file_count != total_input_files:
+        if (
+            parsed_file_count + skipped_file_count + error_file_count
+            != total_input_files
+        ):
             raise RuntimeError("understanding counts failed to reconcile")
 
         all_symbols.sort(
@@ -233,7 +240,9 @@ class CodeUnderstandingService:
                 raise ValueError("a file cannot be both retrieved and skipped")
             seen_paths.add(skipped.file_path)
 
-    def _understand_file(self, source_file: RepositorySourceFile) -> RepositorySourceUnderstanding:
+    def _understand_file(
+        self, source_file: RepositorySourceFile
+    ) -> RepositorySourceUnderstanding:
         line_count = self._line_count(source_file.source_content)
         extension = source_file.file_extension.lower()
 

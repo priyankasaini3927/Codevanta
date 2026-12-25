@@ -18,8 +18,8 @@ from app.core.config import settings
 from app.core.exceptions import AppException
 from app.schemas.analysis import (
     AnalysisIssue,
-    AnalysisRequest,
     AnalysisOutcome,
+    AnalysisRequest,
     ProviderFindingsEnvelope,
     RawFinding,
     RepositoryAnalysisResult,
@@ -58,6 +58,7 @@ class AnalysisExecutionError(AppException):
     ) -> None:
         self.analysis_code = analysis_code
         self.persistence_code = persistence_code
+
         if persistence_code and analysis_code != "analysis_succeeded":
             message = (
                 f"Analysis failed ({analysis_code}); "
@@ -70,6 +71,7 @@ class AnalysisExecutionError(AppException):
         else:
             message = f"Analysis failed ({analysis_code})."
             code = "analysis_failed"
+
         super().__init__(message=message, code=code)
 
 
@@ -95,10 +97,12 @@ class CodeAnalysisService:
         self.config = config or analysis_config_from_settings(settings)
         self.persistence = persistence
         self.provider = provider or NoopProvider()
+
         understanding_config = CodeUnderstandingConfig(
             max_source_chars=self.config.limits.max_source_chars,
             max_source_lines=self.config.limits.max_source_lines,
         )
+
         self.understanding_service = understanding_service or CodeUnderstandingService(
             understanding_config
         )
@@ -115,10 +119,16 @@ class CodeAnalysisService:
         started_at = _utc_now_naive()
 
         try:
-            understanding = self.understanding_service.understand_repository_code(snapshot)
-            input_data = bind_analysis_input(snapshot, understanding, self.config.limits)
+            understanding = self.understanding_service.understand_repository_code(
+                snapshot
+            )
+            input_data = bind_analysis_input(
+                snapshot, understanding, self.config.limits
+            )
         except (AnalysisInputError, ValueError, TypeError) as exc:
-            code = exc.code if isinstance(exc, AppException) else "analysis_input_invalid"
+            code = (
+                exc.code if isinstance(exc, AppException) else "analysis_input_invalid"
+            )
             result = self._input_failure_result(snapshot, code, started_at)
             self._persist_terminal(result, request.trigger_type, started_at, code)
             return result
@@ -126,21 +136,34 @@ class CodeAnalysisService:
         issues: list[AnalysisIssue] = []
         static_result = self.static_service.run(input_data)
         issues.extend(static_result.issues)
+
         if not static_result.ruff_ok:
             self._add_issue_once(
-                issues, issue("ruff_unavailable", "Ruff did not complete successfully.", "ruff")
+                issues,
+                issue(
+                    "ruff_unavailable", "Ruff did not complete successfully.", "ruff"
+                ),
             )
+
         if not static_result.bandit_ok:
             self._add_issue_once(
                 issues,
-                issue("bandit_unavailable", "Bandit did not complete successfully.", "bandit"),
+                issue(
+                    "bandit_unavailable",
+                    "Bandit did not complete successfully.",
+                    "bandit",
+                ),
             )
 
         if not static_result.ruff_ok and not static_result.bandit_ok:
             self._add_issue_once(
                 issues,
-                issue("static_analysis_unavailable", "No static analyzer produced usable output."),
+                issue(
+                    "static_analysis_unavailable",
+                    "No static analyzer produced usable output.",
+                ),
             )
+
             result = build_result(
                 input_data,
                 [],
@@ -156,6 +179,7 @@ class CodeAnalysisService:
                 _utc_now_naive(),
                 error_message="static_analysis_unavailable",
             )
+
             self._persist_terminal(
                 result,
                 request.trigger_type,
@@ -166,21 +190,26 @@ class CodeAnalysisService:
 
         ai_candidates: list[RawFinding] = []
         ai_ok = True
+
         if self.provider.requires_context:
             context = build_minimal_context(input_data, static_result.findings)
         else:
             context = None
+
         try:
             provider_result = self.provider.complete_json(
                 context,
                 ProviderFindingsEnvelope,
                 self.config.ai,
             )
+
             if provider_result.unavailable:
                 ai_ok = False
                 self._add_issue_once(
                     issues,
-                    issue("provider_unavailable", "The AI provider is unavailable.", "ai"),
+                    issue(
+                        "provider_unavailable", "The AI provider is unavailable.", "ai"
+                    ),
                 )
             else:
                 ai_candidates = [
@@ -188,13 +217,17 @@ class CodeAnalysisService:
                     for candidate in provider_result.candidates
                     if candidate.source == "ai"
                 ]
+
         except AIProviderError:
             ai_ok = False
             self._add_issue_once(
                 issues,
                 issue("provider_unavailable", "The AI provider is unavailable.", "ai"),
             )
-        except Exception:
+
+        except Exception:  # noqa: BLE001
+            # Provider implementations are an external boundary; fail safely
+            # without exposing unexpected provider exceptions.
             ai_ok = False
             self._add_issue_once(
                 issues,
@@ -214,6 +247,7 @@ class CodeAnalysisService:
                 item.source,
             )
         )
+
         if len(raw_findings) > self.config.limits.max_raw_findings:
             raw_findings = raw_findings[: self.config.limits.max_raw_findings]
             self._add_issue_once(
@@ -221,24 +255,33 @@ class CodeAnalysisService:
                 issue("finding_limit_exceeded", "Raw findings were limited by policy."),
             )
 
-        findings = process_findings(input_data, raw_findings, self.config.limits, issues)
+        findings = process_findings(
+            input_data, raw_findings, self.config.limits, issues
+        )
+
         analyzers = [
             ToolStatus(
                 name="ruff",
                 status="ok" if static_result.ruff_ok else "failed",
-                finding_count=sum(1 for item in static_result.findings if item.source == "ruff"),
+                finding_count=sum(
+                    1 for item in static_result.findings if item.source == "ruff"
+                ),
             ),
             ToolStatus(
                 name="bandit",
                 status="ok" if static_result.bandit_ok else "failed",
-                finding_count=sum(1 for item in static_result.findings if item.source == "bandit"),
+                finding_count=sum(
+                    1 for item in static_result.findings if item.source == "bandit"
+                ),
             ),
         ]
+
         outcome: AnalysisOutcome = (
             "complete"
             if static_result.ruff_ok and static_result.bandit_ok and ai_ok
             else "partial_static"
         )
+
         result = build_result(
             input_data,
             findings,
@@ -250,12 +293,14 @@ class CodeAnalysisService:
             started_at,
             _utc_now_naive(),
         )
+
         self._persist_terminal(
             result,
             request.trigger_type,
             started_at,
             "analysis_succeeded",
         )
+
         return result
 
     def _persist_terminal(
@@ -267,15 +312,23 @@ class CodeAnalysisService:
     ) -> None:
         if self.persistence is None:
             return
+
         try:
             if result.outcome == "failed":
                 self.persistence.persist_failed_result(result, trigger_type, started_at)
             else:
-                self.persistence.persist_completed_result(result, trigger_type, started_at)
+                self.persistence.persist_completed_result(
+                    result, trigger_type, started_at
+                )
+
         except AppException as exc:
-            persistence_code = exc.code if isinstance(exc, AppException) else "persistence_failed"
+            persistence_code = (
+                exc.code if isinstance(exc, AppException) else "persistence_failed"
+            )
             raise AnalysisExecutionError(analysis_code, persistence_code) from exc
-        except Exception:
+
+        except Exception:  # noqa: BLE001
+            # Persistence is a service boundary; expose only the safe failure code.
             raise AnalysisExecutionError(
                 analysis_code, "analysis_persistence_failed"
             ) from None
@@ -304,6 +357,7 @@ class CodeAnalysisService:
                 ]
             )
         )
+
         return RepositoryAnalysisResult(
             repository_id=snapshot.repository_id,
             github_repo_id=snapshot.github_repo_id,
@@ -322,7 +376,9 @@ class CodeAnalysisService:
                 provider_name=self.provider.name,
                 partial=False,
             ),
-            issues=[issue("analysis_input_invalid", "Analysis input failed validation.")],
+            issues=[
+                issue("analysis_input_invalid", "Analysis input failed validation.")
+            ],
             error_message=code,
             started_at=started_at,
             completed_at=_utc_now_naive(),

@@ -14,6 +14,10 @@ from types import MappingProxyType
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import create_engine, event, func, select
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
 from app.core.analysis_config import AnalysisLimits
 from app.core.config import Settings
 from app.core.exceptions import JobIdempotencyConflictError
@@ -35,9 +39,6 @@ from app.worker.contracts import (
 )
 from app.worker.errors import validate_error_code, validate_error_message
 from app.worker.registry import HandlerRegistry, HandlerRegistryError
-from sqlalchemy import create_engine, event, func, select
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 REPO_ID = "11111111-1111-4111-8111-111111111111"
 REQUEST_ID = "22222222-2222-4222-8222-222222222222"

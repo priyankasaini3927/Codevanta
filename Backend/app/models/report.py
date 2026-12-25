@@ -1,13 +1,12 @@
-
 from sqlalchemy import (
-    String,
     DateTime,
     ForeignKey,
-    Text,
+    Index,
     Integer,
     Numeric,
+    String,
+    Text,
     func,
-    Index,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 

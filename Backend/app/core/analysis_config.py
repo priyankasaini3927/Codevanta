@@ -60,6 +60,7 @@ class AnalysisLimits:
             "evidence_excerpt_chars",
         ):
             _require_positive_int(name, getattr(self, name))
+
         if self.max_persisted_findings > self.max_raw_findings:
             raise ValueError("max_persisted_findings cannot exceed max_raw_findings")
 
@@ -89,14 +90,17 @@ class StaticToolConfig:
             raise ValueError("ruff_select must be E4,E7,E9,F,B,S")
         if self.ruff_target_version != "py314":
             raise ValueError("ruff_target_version must be py314")
+
         _require_positive_int("tool_timeout_seconds", self.tool_timeout_seconds)
         _require_positive_int("total_timeout_seconds", self.total_timeout_seconds)
         _require_positive_int("output_limit_bytes", self.output_limit_bytes)
+
         _require_bounded_int(
             "max_concurrency",
             self.max_concurrency,
             MAX_ANALYSIS_TOOL_CONCURRENCY,
         )
+
         if self.output_limit_bytes > 16 * 1024 * 1024:
             raise ValueError("output_limit_bytes cannot exceed 16 MiB")
 
@@ -113,11 +117,15 @@ class AIProviderConfig:
     def __post_init__(self) -> None:
         if self.provider_name != APPROVED_PROVIDER:
             raise ValueError("only the noop provider is enabled in the MVP")
+
         _require_positive_int("timeout_seconds", self.timeout_seconds)
+
         if not isinstance(self.max_retries, int) or isinstance(self.max_retries, bool):
-            raise ValueError("max_retries must be an integer")
+            raise TypeError("max_retries must be an integer")
+
         if self.max_retries < 0:
             raise ValueError("max_retries must not be negative")
+
         _require_positive_int("max_concurrency", self.max_concurrency)
 
 
@@ -131,11 +139,13 @@ class AnalysisConfig:
 
     def __post_init__(self) -> None:
         if not isinstance(self.limits, AnalysisLimits):
-            raise ValueError("limits must be AnalysisLimits")
+            raise TypeError("limits must be AnalysisLimits")
+
         if not isinstance(self.static, StaticToolConfig):
-            raise ValueError("static must be StaticToolConfig")
+            raise TypeError("static must be StaticToolConfig")
+
         if not isinstance(self.ai, AIProviderConfig):
-            raise ValueError("ai must be AIProviderConfig")
+            raise TypeError("ai must be AIProviderConfig")
 
 
 def analysis_config_from_settings(settings: Settings) -> AnalysisConfig:

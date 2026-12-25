@@ -171,9 +171,14 @@ def test_cors_preflight_and_allowed_origins(client: TestClient) -> None:
         },
     )
     assert preflight.status_code == 200
-    assert preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    assert (
+        preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    )
     assert preflight.headers.get("access-control-allow-credentials") == "true"
-    assert "x-csrf-token" in preflight.headers.get("access-control-allow-headers", "").lower()
+    assert (
+        "x-csrf-token"
+        in preflight.headers.get("access-control-allow-headers", "").lower()
+    )
 
     disallowed = client.get(
         "/api/v1/health",
@@ -227,7 +232,9 @@ def test_cookie_authenticated_unsafe_api_requests_verify_signed_csrf_and_origins
     client.cookies.set("codevanta_csrf", csrf_token)
 
     version, nonce, signature = csrf_token.split(".")
-    bad_signature = f"{version}.{nonce}.{('0' if signature[-1] != '0' else '1')}{signature[:-1]}"
+    bad_signature = (
+        f"{version}.{nonce}.{('0' if signature[-1] != '0' else '1')}{signature[:-1]}"
+    )
     client.cookies.set("codevanta_csrf", bad_signature)
     invalid_signature = client.post(url, headers={CSRF_HEADER_NAME: bad_signature})
     assert invalid_signature.status_code == 403
@@ -235,9 +242,7 @@ def test_cookie_authenticated_unsafe_api_requests_verify_signed_csrf_and_origins
 
     other_session_token = generate_csrf_token("different-session", encryption_key)
     client.cookies.set("codevanta_csrf", other_session_token)
-    session_mismatch = client.post(
-        url, headers={CSRF_HEADER_NAME: other_session_token}
-    )
+    session_mismatch = client.post(url, headers={CSRF_HEADER_NAME: other_session_token})
     assert session_mismatch.status_code == 403
     client.cookies.set("codevanta_csrf", csrf_token)
 

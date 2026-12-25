@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     SESSION_COOKIE_HTTPONLY: bool = True
     SESSION_COOKIE_SAMESITE: Literal["lax", "strict", "none"] = "lax"
 
-    # Analysis Engine (Day 7)
+    # Analysis Engine
     ANALYSIS_PROVIDER: Literal["noop"] = "noop"
     ANALYSIS_MAX_FILES: int = 250
     ANALYSIS_MAX_RAW_FINDINGS: int = 1_000
@@ -63,7 +63,7 @@ class Settings(BaseSettings):
     ANALYSIS_TOOL_OUTPUT_LIMIT_BYTES: int = 2_097_152
     ANALYSIS_TOOL_CONCURRENCY: int = 2
 
-    # Worker (MVP: MySQL-backed, single-process)
+    # Worker
     WORKER_POLL_INTERVAL_SECONDS: float = 5
     WORKER_LEASE_SECONDS: int = 300
     WORKER_SHUTDOWN_GRACE_SECONDS: int = 30
@@ -84,12 +84,16 @@ class Settings(BaseSettings):
     @field_validator("ANALYSIS_TOOL_CONCURRENCY", mode="before")
     @classmethod
     def validate_analysis_tool_concurrency(cls, value: object) -> object:
-        """Reject booleans before int coercion and preserve env-string parsing."""
+        """Reject booleans before integer coercion."""
 
         if isinstance(value, bool):
-            raise ValueError("ANALYSIS_TOOL_CONCURRENCY must be an integer")
+            raise ValueError(  # noqa: TRY004
+                "ANALYSIS_TOOL_CONCURRENCY must be an integer"
+            )
+
         if isinstance(value, str) and value.strip().isdigit():
             return int(value.strip())
+
         return value
 
     @field_validator(
@@ -100,21 +104,28 @@ class Settings(BaseSettings):
     )
     @classmethod
     def validate_worker_numeric_fields(cls, value: object, info) -> object:
-        """Reject booleans and invalid numeric strings for worker settings."""
+        """Reject booleans and invalid numeric strings."""
 
         field_name = info.field_name
+
         if isinstance(value, bool):
-            raise ValueError(f"{field_name} must be a number")  # noqa: TRY004 - preserve ValueError-based config validation contract
+            raise ValueError(  # noqa: TRY004
+                f"{field_name} must be a number"
+            )
+
         if isinstance(value, str):
             stripped = value.strip()
+
             if not stripped:
                 raise ValueError(f"{field_name} must be a valid number")
-            # Accept plain int/float env-string forms; reject malformed values.
+
             if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", stripped):
                 if "." in stripped:
                     return float(stripped)
                 return int(stripped)
+
             raise ValueError(f"{field_name} must be a valid number")
+
         return value
 
     @field_validator("WORKER_ID", mode="before")
@@ -124,47 +135,64 @@ class Settings(BaseSettings):
 
         if value is None:
             return ""
+
         if not isinstance(value, str):
-            raise ValueError("WORKER_ID must be a string")  # noqa: TRY004 - preserve ValueError-based config validation contract
+            raise TypeError("WORKER_ID must be a string")
+
         return value.strip()
 
     @field_validator("TOKEN_ENCRYPTION_KEY")
     @classmethod
     def validate_token_encryption_key(cls, value: str) -> str:
-        """Reject malformed configured Fernet keys without exposing their value."""
+        """Reject malformed Fernet keys without exposing their value."""
+
         if not value:
             return value
+
         try:
             Fernet(value.encode("utf-8"))
         except (TypeError, ValueError) as exc:
             raise ValueError("TOKEN_ENCRYPTION_KEY must be a valid Fernet key") from exc
+
         return value
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> object:
+        """Parse and validate explicit CORS origins."""
+
         if isinstance(value, str):
             stripped = value.strip()
+
             if not stripped:
                 return []
+
             if stripped.startswith("["):
                 parsed = json.loads(stripped)
+
                 if not isinstance(parsed, list):
                     raise ValueError("CORS_ORIGINS JSON value must be a list")
+
                 value = parsed
             else:
-                value = [origin.strip() for origin in stripped.split(",") if origin.strip()]
+                value = [
+                    origin.strip() for origin in stripped.split(",") if origin.strip()
+                ]
 
         if not isinstance(value, list):
-            raise ValueError("CORS_ORIGINS must be a list or comma-separated string")
+            raise TypeError("CORS_ORIGINS must be a list or comma-separated string")
 
         origins: list[str] = []
+
         for origin in value:
             if not isinstance(origin, str):
-                raise ValueError("CORS_ORIGINS entries must be strings")
+                raise TypeError("CORS_ORIGINS entries must be strings")
+
             normalized = origin.strip()
+
             if not normalized or normalized == "*":
                 raise ValueError("CORS_ORIGINS must contain explicit origins")
+
             try:
                 parsed = urlsplit(normalized)
                 hostname = parsed.hostname
@@ -196,7 +224,9 @@ class Settings(BaseSettings):
                     ascii_hostname = hostname.encode("idna").decode("ascii")
                 except UnicodeError as exc:
                     raise ValueError("CORS_ORIGINS contains an invalid origin") from exc
+
                 labels = ascii_hostname.rstrip(".").split(".")
+
                 if (
                     not ascii_hostname
                     or len(ascii_hostname) > 253
@@ -209,9 +239,12 @@ class Settings(BaseSettings):
                     )
                 ):
                     raise ValueError("CORS_ORIGINS contains an invalid origin")
+
             if port is not None and not 1 <= port <= 65535:
                 raise ValueError("CORS_ORIGINS contains an invalid origin")
+
             origins.append(normalized.rstrip("/"))
+
         return origins
 
     @model_validator(mode="after")
@@ -221,12 +254,20 @@ class Settings(BaseSettings):
             and not self.effective_session_cookie_secure
         ):
             raise ValueError("SameSite=None requires Secure session cookies")
+
         if self.SESSION_ACTIVITY_UPDATE_MINUTES <= 0:
             raise ValueError("SESSION_ACTIVITY_UPDATE_MINUTES must be positive")
+
         if self.GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS < 0:
-            raise ValueError("GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS must not be negative")
+            raise ValueError(
+                "GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS must not be negative"
+            )
+
         if self.GITHUB_INSTALLATION_SETUP_STATE_EXPIRE_MINUTES <= 0:
-            raise ValueError("GITHUB_INSTALLATION_SETUP_STATE_EXPIRE_MINUTES must be positive")
+            raise ValueError(
+                "GITHUB_INSTALLATION_SETUP_STATE_EXPIRE_MINUTES must be positive"
+            )
+
         for name in (
             "ANALYSIS_MAX_FILES",
             "ANALYSIS_MAX_RAW_FINDINGS",
@@ -238,39 +279,59 @@ class Settings(BaseSettings):
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
+
         if self.ANALYSIS_TOOL_CONCURRENCY > MAX_ANALYSIS_TOOL_CONCURRENCY:
             raise ValueError(
-                f"ANALYSIS_TOOL_CONCURRENCY cannot exceed {MAX_ANALYSIS_TOOL_CONCURRENCY}"
+                "ANALYSIS_TOOL_CONCURRENCY cannot exceed "
+                f"{MAX_ANALYSIS_TOOL_CONCURRENCY}"
             )
+
         if self.ANALYSIS_MAX_PERSISTED_FINDINGS > self.ANALYSIS_MAX_RAW_FINDINGS:
             raise ValueError(
-                "ANALYSIS_MAX_PERSISTED_FINDINGS cannot exceed ANALYSIS_MAX_RAW_FINDINGS"
+                "ANALYSIS_MAX_PERSISTED_FINDINGS cannot exceed "
+                "ANALYSIS_MAX_RAW_FINDINGS"
             )
+
         if self.ANALYSIS_RUFF_SELECT != "E4,E7,E9,F,B,S":
             raise ValueError("ANALYSIS_RUFF_SELECT must be E4,E7,E9,F,B,S")
+
         if not self.ANALYSIS_RUFF_EXECUTABLE or not self.ANALYSIS_BANDIT_EXECUTABLE:
             raise ValueError("analysis tool executables must be non-empty")
+
         if self.WORKER_POLL_INTERVAL_SECONDS <= 0:
             raise ValueError("WORKER_POLL_INTERVAL_SECONDS must be greater than zero")
+
         if self.WORKER_POLL_INTERVAL_SECONDS > 60:
             raise ValueError("WORKER_POLL_INTERVAL_SECONDS cannot exceed 60 seconds")
+
         if self.WORKER_LEASE_SECONDS <= 0:
             raise ValueError("WORKER_LEASE_SECONDS must be greater than zero")
+
         if self.WORKER_LEASE_SECONDS > 3600:
             raise ValueError("WORKER_LEASE_SECONDS cannot exceed 3600 seconds")
+
         if self.WORKER_LEASE_SECONDS <= self.WORKER_POLL_INTERVAL_SECONDS:
             raise ValueError(
                 "WORKER_LEASE_SECONDS must be greater than WORKER_POLL_INTERVAL_SECONDS"
             )
+
         if self.WORKER_SHUTDOWN_GRACE_SECONDS < 0:
-            raise ValueError("WORKER_SHUTDOWN_GRACE_SECONDS must be between 0 and 300 seconds")
+            raise ValueError(
+                "WORKER_SHUTDOWN_GRACE_SECONDS must be between 0 and 300 seconds"
+            )
+
         if self.WORKER_SHUTDOWN_GRACE_SECONDS > 300:
-            raise ValueError("WORKER_SHUTDOWN_GRACE_SECONDS must be between 0 and 300 seconds")
+            raise ValueError(
+                "WORKER_SHUTDOWN_GRACE_SECONDS must be between 0 and 300 seconds"
+            )
+
         if self.WORKER_ID:
             if len(self.WORKER_ID) > 64:
                 raise ValueError("WORKER_ID must be 64 characters or fewer")
+
             if not re.fullmatch(r"[A-Za-z0-9._:-]+", self.WORKER_ID):
                 raise ValueError("WORKER_ID contains invalid characters")
+
         return self
 
     model_config = SettingsConfigDict(

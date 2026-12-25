@@ -21,17 +21,17 @@ model has no server default.
 Deploy this migration as a separate release step; it is intentionally not
 combined with the expand migration.
 """
-from typing import Sequence, Union
 
-from alembic import op
+from collections.abc import Sequence
+
 import sqlalchemy as sa
-
+from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = "d2e3f4a5b6c7"
-down_revision: Union[str, Sequence[str], None] = "c1f2a3b4d5e6"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | Sequence[str] | None = "c1f2a3b4d5e6"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def _is_offline() -> bool:

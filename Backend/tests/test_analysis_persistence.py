@@ -19,7 +19,11 @@ from app.core.analysis_config import (
 from app.database.base import Base
 from app.models.analysis_run import AnalysisRun
 from app.models.finding import Finding
-from app.schemas.analysis import AnalysisSummary, RepositoryAnalysisResult, ValidatedFinding
+from app.schemas.analysis import (
+    AnalysisSummary,
+    RepositoryAnalysisResult,
+    ValidatedFinding,
+)
 from app.services import analysis_persistence_service as persistence_module
 from app.services import finding_pipeline as finding_pipeline_module
 from app.services.analysis_persistence_service import (
@@ -29,7 +33,10 @@ from app.services.analysis_persistence_service import (
     AnalysisPersistenceError,
     AnalysisPersistenceService,
 )
-from app.services.code_analysis_service import AnalysisExecutionError, CodeAnalysisService
+from app.services.code_analysis_service import (
+    AnalysisExecutionError,
+    CodeAnalysisService,
+)
 from app.services.finding_pipeline import redact_text
 from app.services.static_analysis_service import StaticAnalysisResult
 
@@ -181,9 +188,8 @@ def test_database_failure_rolls_back_run_and_findings(
         ]
     )
 
-    with session_factory() as session:
-        with pytest.raises(AnalysisPersistenceError):
-            AnalysisPersistenceService(session).persist_completed_result(result)
+    with session_factory() as session, pytest.raises(AnalysisPersistenceError):
+        AnalysisPersistenceService(session).persist_completed_result(result)
 
     with session_factory() as check:
         assert list(check.scalars(select(AnalysisRun)).all()) == []
@@ -262,7 +268,7 @@ def test_persisted_finding_descriptions_never_retain_credentials(
             ("outer", "inner", "tail"),
         ),
         (
-            'password=("first \\\"quoted\\\"\nsecond"), host=example.com',
+            'password=("first \\"quoted\\"\nsecond"), host=example.com',
             ("first", "quoted", "second"),
         ),
         (
@@ -332,7 +338,9 @@ class FailingPersistence:
         self.failed_calls = 0
         self.completed_calls = 0
 
-    def persist_failed_result(self, result: Any, trigger_type: str, started_at: Any) -> None:
+    def persist_failed_result(
+        self, result: Any, trigger_type: str, started_at: Any
+    ) -> None:
         self.failed_calls += 1
         raise AnalysisPersistenceError(message="Terminal write failed.")
 
@@ -351,7 +359,9 @@ class StaticOnlyService:
         return self.result
 
 
-def test_terminal_persistence_failure_is_not_retried_and_preserves_both_errors() -> None:
+def test_terminal_persistence_failure_is_not_retried_and_preserves_both_errors() -> (
+    None
+):
     persistence = FailingPersistence()
 
     service = CodeAnalysisService(
@@ -434,14 +444,18 @@ def test_unexpected_persistence_failure_preserves_both_failure_codes() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
-        def persist_failed_result(self, result: Any, trigger_type: str, started_at: Any) -> None:
+        def persist_failed_result(
+            self, result: Any, trigger_type: str, started_at: Any
+        ) -> None:
             self.calls += 1
             raise TypeError("sql parameters contain token=supersecret")
 
         def persist_completed_result(
             self, result: Any, trigger_type: str, started_at: Any
         ) -> None:
-            raise AssertionError("a failed analysis must not persist completed findings")
+            raise AssertionError(
+                "a failed analysis must not persist completed findings"
+            )
 
     persistence = UnexpectedFailingPersistence()
     service = CodeAnalysisService(

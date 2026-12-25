@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -34,7 +35,9 @@ class GitHubApiClient:
     def __init__(
         self,
         settings: Settings,
-        token_provider: Callable[[int], InstallationAccessToken] | InstallationTokenCache | None = None,
+        token_provider: Callable[[int], InstallationAccessToken]
+        | InstallationTokenCache
+        | None = None,
         http_client_factory: Callable[[], httpx.Client] | None = None,
         _app_service: GitHubAppService | None = None,
     ) -> None:
@@ -42,7 +45,9 @@ class GitHubApiClient:
         self._app_service = _app_service or GitHubAppService(settings)
         if token_provider is None:
             skew = settings.GITHUB_INSTALLATION_TOKEN_REFRESH_SKEW_SECONDS
-            token_provider = InstallationTokenCache(self._app_service, refresh_skew_seconds=skew)
+            token_provider = InstallationTokenCache(
+                self._app_service, refresh_skew_seconds=skew
+            )
         self._token_provider = token_provider
         self._http_client_factory = http_client_factory or self._create_http_client
 
@@ -68,7 +73,9 @@ class GitHubApiClient:
         """
         token = self._token_for(installation_id)
         url = self._resolve_url(path)
-        response = self._send(token, "GET", url, params=params, allow_missing=allow_missing)
+        response = self._send(
+            token, "GET", url, params=params, allow_missing=allow_missing
+        )
         return self._json_body(response)
 
     def request_json(
@@ -85,7 +92,14 @@ class GitHubApiClient:
             raise ValueError("HTTP method must not be empty.")
         token = self._token_for(installation_id)
         url = self._resolve_url(path)
-        response = self._send(token, method.upper(), url, params=params, json_body=json_body, headers=headers)
+        response = self._send(
+            token,
+            method.upper(),
+            url,
+            params=params,
+            json_body=json_body,
+            headers=headers,
+        )
         return self._json_body(response)
 
     def get_paginated_list(
@@ -123,26 +137,35 @@ class GitHubApiClient:
                     raise GitHubAppProviderError()
                 items.extend(payload)
             else:
-                page_items, page_total = self._extract_paginated_envelope(payload, items_key)
+                page_items, page_total = self._extract_paginated_envelope(
+                    payload, items_key
+                )
                 if expected_total is None:
                     expected_total = page_total
                 elif page_total != expected_total:
                     raise GitHubAppProviderError()
                 items.extend(page_items)
             url = self._next_page_url(response.headers.get("Link"))
-        if items_key is not None:
-            if expected_total is None or len(items) != expected_total:
-                raise GitHubAppProviderError()
+        if items_key is not None and (
+            expected_total is None or len(items) != expected_total
+        ):
+            raise GitHubAppProviderError()
         return items
 
     @staticmethod
-    def _extract_paginated_envelope(payload: Any, items_key: str) -> tuple[list[Any], int]:
+    def _extract_paginated_envelope(
+        payload: Any, items_key: str
+    ) -> tuple[list[Any], int]:
         if not isinstance(items_key, str) or not items_key:
             raise GitHubAppProviderError()
         if not isinstance(payload, dict):
             raise GitHubAppProviderError()
         total_count = payload.get("total_count")
-        if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count < 0:
+        if (
+            isinstance(total_count, bool)
+            or not isinstance(total_count, int)
+            or total_count < 0
+        ):
             raise GitHubAppProviderError()
         page_items = payload.get(items_key)
         if not isinstance(page_items, list):
@@ -152,18 +175,31 @@ class GitHubApiClient:
     # --- internals ---
 
     def _token_for(self, installation_id: int) -> InstallationAccessToken:
-        if isinstance(installation_id, bool) or not isinstance(installation_id, int) or installation_id <= 0:
+        if (
+            isinstance(installation_id, bool)
+            or not isinstance(installation_id, int)
+            or installation_id <= 0
+        ):
             raise ValueError("Installation ID must be a positive integer.")
         token = self._token_provider(installation_id)
-        if not isinstance(token, InstallationAccessToken) or not token.access_token.strip():
+        if (
+            not isinstance(token, InstallationAccessToken)
+            or not token.access_token.strip()
+        ):
             raise GitHubAppProviderError()
         return token
 
     def _base_url(self) -> str:
         return self._app_service.get_api_base_url()
 
-    def _resolve_url(self, path: str, *, params: dict[str, Any] | None = None) -> httpx.URL:
-        if not isinstance(path, str) or not path.strip() or any(c in path for c in "\r\n"):
+    def _resolve_url(
+        self, path: str, *, params: dict[str, Any] | None = None
+    ) -> httpx.URL:
+        if (
+            not isinstance(path, str)
+            or not path.strip()
+            or any(c in path for c in "\r\n")
+        ):
             raise GitHubAppProviderError()
         base = httpx.URL(self._base_url())
         candidate = path.strip()
@@ -174,7 +210,7 @@ class GitHubApiClient:
                 raise GitHubAppProviderError()
         else:
             # Reject protocol-relative and backslash tricks before joining.
-            if candidate.startswith("//") or candidate.startswith("\\\\"):
+            if candidate.startswith(("//", "\\\\")):
                 raise GitHubAppProviderError()
             url = base.join(candidate if candidate.startswith("/") else f"/{candidate}")
             # httpx join on a base without trailing slash drops the last
@@ -203,7 +239,9 @@ class GitHubApiClient:
             and not url.password
         )
 
-    def _headers(self, token: InstallationAccessToken, extra: dict[str, str] | None) -> dict[str, str]:
+    def _headers(
+        self, token: InstallationAccessToken, extra: dict[str, str] | None
+    ) -> dict[str, str]:
         headers = {
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token.access_token}",

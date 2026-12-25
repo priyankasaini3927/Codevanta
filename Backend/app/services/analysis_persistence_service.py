@@ -79,17 +79,21 @@ class AnalysisPersistenceService:
 
         try:
             findings = self._prepared_findings(result)
-        except Exception:
+        except Exception:  # noqa: BLE001
+            # Keep unexpected finding-validation failures behind a safe API error.
             raise AnalysisPersistenceError(
                 message="Finding data failed validation."
             ) from None
 
         try:
             run_id = str(uuid4())
-        except Exception:
+        except Exception:  # noqa: BLE001
+            # Keep unexpected identifier-generation failures behind a safe API error.
             raise AnalysisPersistenceError() from None
+
         started = started_at or result.started_at
         completed = result.completed_at or _naive_utc()
+
         try:
             with self.db.begin():
                 self.db.add(
@@ -105,6 +109,7 @@ class AnalysisPersistenceService:
                     )
                 )
                 self.db.flush()
+
                 for finding in findings:
                     self.db.add(
                         Finding(
@@ -124,7 +129,8 @@ class AnalysisPersistenceService:
                             status=FINDING_STATUS_OPEN,
                         )
                     )
-        except Exception:
+        except Exception:  # noqa: BLE001
+            # Preserve atomic rollback and prevent database internals from escaping.
             raise AnalysisPersistenceError() from None
 
         result.summary.persisted_finding_count = len(findings)
@@ -140,10 +146,13 @@ class AnalysisPersistenceService:
 
         started = started_at or result.started_at
         completed = result.completed_at or _naive_utc()
+
         try:
             run_id = str(uuid4())
-        except Exception:
+        except Exception:  # noqa: BLE001
+            # Keep unexpected identifier-generation failures behind a safe API error.
             raise AnalysisPersistenceError() from None
+
         try:
             with self.db.begin():
                 self.db.add(
@@ -158,19 +167,26 @@ class AnalysisPersistenceService:
                         error_message=_safe_error_message(result.error_message),
                     )
                 )
-        except Exception:
+        except Exception:  # noqa: BLE001
+            # Preserve atomic rollback and prevent database internals from escaping.
             raise AnalysisPersistenceError() from None
 
     @staticmethod
-    def _prepared_findings(result: RepositoryAnalysisResult) -> list[ValidatedFinding]:
+    def _prepared_findings(
+        result: RepositoryAnalysisResult,
+    ) -> list[ValidatedFinding]:
         findings: list[ValidatedFinding] = []
         seen: set[str] = set()
+
         for finding in result.findings:
             _validate_finding(finding)
+
             if finding.fingerprint in seen:
                 continue
+
             seen.add(finding.fingerprint)
             findings.append(finding)
+
         return findings
 
 

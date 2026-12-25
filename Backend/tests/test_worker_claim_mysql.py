@@ -19,6 +19,10 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 import pytest
+from sqlalchemy import event, select, text, update
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import Session, sessionmaker
+
 from app.core.job_lifecycle import (
     JOB_KIND_EXECUTABLE,
     JOB_STATUS_CANCELLED,
@@ -33,9 +37,6 @@ from app.worker.claim import ValidatedClaimRequest, validate_claim_request
 from app.worker.claim_service import claim_executable_jobs
 from app.worker.contracts import ClaimedJob
 from app.worker.discovery import DEFAULT_DISCOVERY_LIMIT, discover_executable_jobs
-from sqlalchemy import event, select, text, update
-from sqlalchemy.engine import Connection
-from sqlalchemy.orm import Session, sessionmaker
 from tests.mysql_test_support import (
     create_scratch_engine,
     mysql_scratch_url,
@@ -160,9 +161,7 @@ def _seed_jobs(engine, jobs: list[Job]) -> None:
         session.commit()
 
 
-def _row_state(
-    executor: Session | Connection, job_id: str
-) -> dict[str, object] | None:
+def _row_state(executor: Session | Connection, job_id: str) -> dict[str, object] | None:
     table = Job.__table__
     row = executor.execute(
         select(
@@ -215,9 +214,11 @@ def _assert_canonical_uuid4(value: str) -> None:
 
 def _assert_repeatable_read(engine) -> None:
     with engine.connect() as connection:
-        isolation = str(
-            connection.execute(text("SELECT @@transaction_isolation")).scalar_one()
-        ).strip().upper()
+        isolation = (
+            str(connection.execute(text("SELECT @@transaction_isolation")).scalar_one())
+            .strip()
+            .upper()
+        )
         connection.rollback()
     assert isolation == "REPEATABLE-READ"
 
@@ -1033,9 +1034,7 @@ def test_claim_mysql_job_type_filter_claims_only_selected_type(
     )
 
     with _session_factory(mysql_engine)() as session:
-        claimed = claim_executable_jobs(
-            session, _request(job_type="analysis_run")
-        )
+        claimed = claim_executable_jobs(session, _request(job_type="analysis_run"))
         assert _claimed_ids(claimed) == [analysis_id]
         assert claimed[0].job_type == "analysis_run"
         session.commit()
@@ -1255,7 +1254,9 @@ def test_claim_mysql_revalidates_eligibility_after_discovery(mysql_engine) -> No
     external_update_index = events.index("external_update")
     external_commit_index = events.index("external_commit")
     update_index = events.index("update")
-    assert discovery_index < external_update_index < external_commit_index < update_index
+    assert (
+        discovery_index < external_update_index < external_commit_index < update_index
+    )
 
     assert len(updates) == 1
     sql, rowcount = updates[0]
@@ -1331,9 +1332,7 @@ def test_claim_mysql_continues_after_first_candidate_loses_eligibility(
     discovery_index = events.index("discovery")
     external_update_index = events.index("external_update")
     external_commit_index = events.index("external_commit")
-    update_indices = [
-        index for index, kind in enumerate(events) if kind == "update"
-    ]
+    update_indices = [index for index, kind in enumerate(events) if kind == "update"]
     assert len(update_indices) == 3
     assert (
         discovery_index
@@ -1410,8 +1409,8 @@ def test_claim_mysql_revalidates_attempt_budget_after_discovery(mysql_engine) ->
     assert before["available_at"] == available_at
     assert before["lease_token"] is None
 
-    claimed, events, updates, external_rowcount = (
-        _claim_after_attempt_budget_exhausted(mysql_engine, job_id, max_attempts)
+    claimed, events, updates, external_rowcount = _claim_after_attempt_budget_exhausted(
+        mysql_engine, job_id, max_attempts
     )
 
     assert external_rowcount == 1
@@ -1427,7 +1426,9 @@ def test_claim_mysql_revalidates_attempt_budget_after_discovery(mysql_engine) ->
     external_update_index = events.index("external_update")
     external_commit_index = events.index("external_commit")
     update_index = events.index("update")
-    assert discovery_index < external_update_index < external_commit_index < update_index
+    assert (
+        discovery_index < external_update_index < external_commit_index < update_index
+    )
 
     assert len(updates) == 1
     sql, rowcount = updates[0]
@@ -1490,7 +1491,9 @@ def test_claim_mysql_revalidates_job_type_after_discovery(mysql_engine) -> None:
     external_update_index = events.index("external_update")
     external_commit_index = events.index("external_commit")
     update_index = events.index("update")
-    assert discovery_index < external_update_index < external_commit_index < update_index
+    assert (
+        discovery_index < external_update_index < external_commit_index < update_index
+    )
 
     assert len(updates) == 1
     sql, rowcount = updates[0]
