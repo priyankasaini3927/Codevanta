@@ -44,6 +44,8 @@ COMMIT_SHA = "a" * 40
 UPPERCASE_SHA = "A" * 40
 SHA256 = "b" * 64
 UPPERCASE_SHA256 = "B" * 64
+UPPERCASE_UUID = "33333333-3333-4333-8333-33333333333A"
+SECRET_LIKE_VALUE = "ghp_abcdefghijklmnopqrstuvwxyz123456"
 URL = "/api/v1/analysis/runs"
 
 
@@ -290,25 +292,84 @@ def test_inactive_installation_rejection(
 @pytest.mark.parametrize(
     "body",
     [
-        _body(user_id=USER_ID),
-        _body(commit_sha="main"),
-        _body(commit_sha="refs/heads/main"),
-        _body(commit_sha="HEAD"),
-        _body(commit_sha="a" * 39),
-        _body(commit_sha="a" * 41),
-        _body(commit_sha="g" * 40),
-        _body(commit_sha="G" * 64),
-        _body(commit_sha=123),
-        _body(commit_sha=None),
-        {"repository_id": REPO_ID},
-        _body(repository_id="11111111111141118111111111111111"),
+        pytest.param(_body(user_id=USER_ID), id="extra_user_id"),
+        pytest.param(_body(token=SECRET_LIKE_VALUE), id="extra_secret_token"),
+        pytest.param(
+            _body(idempotency_key="analysis-run:1"), id="extra_idempotency_key"
+        ),
+        pytest.param(_body(trigger_type="manual"), id="extra_trigger_type"),
+        pytest.param(_body(commit_sha="main"), id="branch_ref"),
+        pytest.param(_body(commit_sha="refs/heads/main"), id="ref_path"),
+        pytest.param(_body(commit_sha="HEAD"), id="floating_ref"),
+        pytest.param(_body(commit_sha="a" * 39), id="short_sha1"),
+        pytest.param(_body(commit_sha="a" * 41), id="long_sha1"),
+        pytest.param(_body(commit_sha="b" * 63), id="short_sha256"),
+        pytest.param(_body(commit_sha="b" * 65), id="long_sha256"),
+        pytest.param(_body(commit_sha="g" * 40), id="non_hex_sha1"),
+        pytest.param(_body(commit_sha="G" * 64), id="non_hex_sha256"),
+        pytest.param(_body(commit_sha="a" * 39 + "\n"), id="sha_with_whitespace"),
+        pytest.param(_body(commit_sha=123), id="integer_sha"),
+        pytest.param(_body(commit_sha=True), id="bool_sha"),
+        pytest.param(_body(commit_sha=["a" * 40]), id="list_sha"),
+        pytest.param(_body(commit_sha=None), id="null_sha"),
+        pytest.param({"commit_sha": UPPERCASE_SHA}, id="missing_repository_id"),
+        pytest.param({"repository_id": REPO_ID}, id="missing_commit_sha"),
+        pytest.param({}, id="empty_body"),
+        pytest.param(
+            _body(repository_id="11111111111141118111111111111111"),
+            id="non_canonical_uuid",
+        ),
+        pytest.param(_body(repository_id=UPPERCASE_UUID), id="uppercase_uuid"),
+        pytest.param(_body(repository_id="not-a-uuid"), id="invalid_uuid"),
+        pytest.param(_body(repository_id=""), id="empty_repository_id"),
+        pytest.param(_body(repository_id=None), id="null_repository_id"),
+        pytest.param(_body(repository_id=123), id="integer_repository_id"),
+        pytest.param(_body(repository_id=True), id="bool_repository_id"),
+        pytest.param(_body(repository_id=1.5), id="float_repository_id"),
     ],
 )
 def test_invalid_request_and_sha_rejection(api_client, api_db, body) -> None:
     response = api_client.post(URL, json=body)
 
-    assert response.status_code == 422
-    assert response.json()["error"]["code"] == "validation_error"
+    assert response.status_code == 422, response.text
+    envelope = response.json()
+    assert envelope["success"] is False
+    assert envelope["data"] is None
+    assert envelope["error"]["code"] == "validation_error"
+    assert envelope["error"]["message"] == "Request validation failed."
+    details = envelope["error"]["details"]
+    assert isinstance(details, list) and details
+    assert all(set(detail) == {"field", "message", "type"} for detail in details)
+    assert SECRET_LIKE_VALUE not in response.text
+    assert _job_rows(api_db) == []
+
+
+@pytest.mark.parametrize(
+    "raw_body",
+    [
+        pytest.param(b"{not valid json", id="malformed_json"),
+        pytest.param(b"", id="empty_payload"),
+        pytest.param(b"[]", id="json_array"),
+        pytest.param(b"null", id="json_null"),
+        pytest.param(b"42", id="json_number"),
+        pytest.param(b'"a string"', id="json_string"),
+    ],
+)
+def test_malformed_json_and_non_object_payloads_are_rejected(
+    api_client, api_db, raw_body
+) -> None:
+    response = api_client.post(
+        URL,
+        content=raw_body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 422, response.text
+    envelope = response.json()
+    assert envelope["success"] is False
+    assert envelope["data"] is None
+    assert envelope["error"]["code"] == "validation_error"
+    assert isinstance(envelope["error"]["details"], list)
     assert _job_rows(api_db) == []
 
 

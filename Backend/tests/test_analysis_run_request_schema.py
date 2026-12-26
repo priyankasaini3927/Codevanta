@@ -21,8 +21,10 @@ REPO_ID = "11111111-1111-4111-8111-111111111111"
 USER_ID = "22222222-2222-4222-8222-222222222222"
 COMMIT_SHA = "a" * 40
 UPPERCASE_SHA = "A" * 40
+MIXED_CASE_SHA = "aA" * 20
 SHA256 = "b" * 64
 UPPERCASE_SHA256 = "B" * 64
+MIXED_CASE_SHA256 = "bB" * 32
 UPPERCASE_UUID = "11111111-1111-4111-8111-11111111111A"
 NON_CANONICAL_UUID = "11111111111141118111111111111111"
 SECRET_LIKE_VALUE = "ghp_abcdefghijklmnopqrstuvwxyz123456"
@@ -59,10 +61,19 @@ def test_valid_canonical_request_preserves_values_and_does_not_mutate_input() ->
     [
         (COMMIT_SHA, COMMIT_SHA),
         (UPPERCASE_SHA, COMMIT_SHA),
+        (MIXED_CASE_SHA, COMMIT_SHA),
         (SHA256, SHA256),
         (UPPERCASE_SHA256, SHA256),
+        (MIXED_CASE_SHA256, SHA256),
     ],
-    ids=["sha1_lower", "sha1_upper", "sha256_lower", "sha256_upper"],
+    ids=[
+        "sha1_lower",
+        "sha1_upper",
+        "sha1_mixed_case",
+        "sha256_lower",
+        "sha256_upper",
+        "sha256_mixed_case",
+    ],
 )
 def test_commit_sha_accepts_full_sha1_or_sha256_and_normalizes_case(
     commit_sha: str, expected: str
@@ -101,8 +112,16 @@ def test_validated_request_maps_directly_to_analysis_run_payload() -> None:
         pytest.param(_body(repository_id=""), id="empty_repository_id"),
         pytest.param(_body(repository_id=123), id="integer_repository_id"),
         pytest.param(_body(repository_id=True), id="bool_repository_id"),
+        pytest.param(_body(repository_id=1.5), id="float_repository_id"),
         pytest.param(_body(repository_id=None), id="null_repository_id"),
+        pytest.param(
+            _body(repository_id="{11111111-1111-4111-8111-111111111111}"),
+            id="braced_uuid",
+        ),
+        pytest.param(_body(repository_id=" " + REPO_ID), id="padded_uuid"),
         pytest.param(_body(commit_sha="A" * 39 + "G"), id="non_hex_commit_sha"),
+        pytest.param(_body(commit_sha="A" * 63 + "G"), id="non_hex_sha256"),
+        pytest.param(_body(commit_sha=" " + COMMIT_SHA), id="padded_commit_sha"),
         pytest.param(_body(commit_sha="a" * 39), id="short_sha1"),
         pytest.param(_body(commit_sha="a" * 41), id="long_sha1"),
         pytest.param(_body(commit_sha="b" * 63), id="short_sha256"),
@@ -113,6 +132,8 @@ def test_validated_request_maps_directly_to_analysis_run_payload() -> None:
         pytest.param(_body(commit_sha=""), id="empty_commit_sha"),
         pytest.param(_body(commit_sha=123), id="integer_commit_sha"),
         pytest.param(_body(commit_sha=False), id="bool_commit_sha"),
+        pytest.param(_body(commit_sha=["a" * 40]), id="list_commit_sha"),
+        pytest.param(_body(commit_sha={"value": COMMIT_SHA}), id="dict_commit_sha"),
         pytest.param(_body(commit_sha=None), id="null_commit_sha"),
         pytest.param(_body(user_id=USER_ID), id="extra_user_id"),
         pytest.param(_body(token=SECRET_LIKE_VALUE), id="extra_token"),
@@ -140,6 +161,9 @@ def test_malformed_requests_are_rejected(body: object) -> None:
             "string_type",
             "string_too_short",
             "string_too_long",
+            "float_type",
+            "list_type",
+            "dict_type",
             "value_error",
             "extra_forbidden",
             "model_type",
