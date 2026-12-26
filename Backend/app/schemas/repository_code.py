@@ -19,17 +19,22 @@ _CANONICAL_UUID_LENGTH = 36
 _MAX_PATH_LENGTH = 4096
 
 
-def validate_repository_id(value: object) -> str:
-    """Return a canonical lowercase UUID repository identifier."""
+def validate_canonical_uuid(value: object, *, field_name: str) -> str:
+    """Return a canonical lowercase UUID string for ``field_name``."""
     if not isinstance(value, str) or len(value) != _CANONICAL_UUID_LENGTH:
-        raise ValueError("repository_id must be a canonical UUID")
+        raise ValueError(f"{field_name} must be a canonical UUID")
     try:
         parsed = UUID(value)
     except (AttributeError, TypeError, ValueError):
-        raise ValueError("repository_id must be a canonical UUID") from None
+        raise ValueError(f"{field_name} must be a canonical UUID") from None
     if str(parsed) != value:
-        raise ValueError("repository_id must be a canonical lowercase UUID")
+        raise ValueError(f"{field_name} must be a canonical lowercase UUID")
     return value
+
+
+def validate_repository_id(value: object) -> str:
+    """Return a canonical lowercase UUID repository identifier."""
+    return validate_canonical_uuid(value, field_name="repository_id")
 
 
 def validate_commit_sha(value: object) -> str:
@@ -113,6 +118,7 @@ __all__ = [
     "RepositoryCodeSnapshot",
     "RepositorySourceFile",
     "SkippedRepositoryFile",
+    "validate_canonical_uuid",
     "validate_commit_sha",
     "validate_repository_id",
 ]

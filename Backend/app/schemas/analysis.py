@@ -14,8 +14,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.core.job_lifecycle import MAX_ATTEMPTS
 from app.schemas.code_understanding import RepositorySourceUnderstanding
+from app.schemas.job import AnalysisRunPayload
 from app.schemas.repository_code import (
+    validate_canonical_uuid,
     validate_commit_sha,
     validate_repository_id,
 )
@@ -103,6 +106,88 @@ class AnalysisRunRequest(_StrictModel):
     @classmethod
     def _validate_commit_sha(cls, value: str) -> str:
         return validate_commit_sha(value)
+
+
+ExecutableJobStatus = Literal[
+    "queued",
+    "running",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "exhausted",
+]
+
+
+class AnalysisJobEnqueueResponse(_StrictModel):
+    """Strict, closed representation of one ``analysis_run`` job after enqueue.
+
+    Every field is derived from an actual ``jobs`` row and its validated
+    ``AnalysisRunPayload``. It intentionally carries no findings, analysis
+    rows, credentials, or terminal analysis results: those belong to the
+    worker/persistence lifecycle and are never produced by enqueueing.
+
+    API endpoints wrap this model in ``APIResponse[AnalysisJobEnqueueResponse]``.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    job_id: str = Field(min_length=36, max_length=36)
+    job_kind: Literal["executable"]
+    job_type: Literal["analysis_run"]
+    repository_id: str = Field(min_length=36, max_length=36)
+    commit_sha: str = Field(min_length=40, max_length=64)
+    status: ExecutableJobStatus
+    attempts: int = Field(ge=0)
+    max_attempts: int = Field(ge=1, le=MAX_ATTEMPTS)
+    available_at: datetime
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("job_id")
+    @classmethod
+    def _validate_job_id(cls, value: str) -> str:
+        return validate_canonical_uuid(value, field_name="job_id")
+
+    @field_validator("repository_id")
+    @classmethod
+    def _validate_repository_id(cls, value: str) -> str:
+        return validate_repository_id(value)
+
+    @field_validator("commit_sha")
+    @classmethod
+    def _validate_commit_sha(cls, value: str) -> str:
+        return validate_commit_sha(value)
+
+    @field_validator("available_at", "created_at", "updated_at")
+    @classmethod
+    def _validate_naive_utc(cls, value: datetime) -> datetime:
+        if value.tzinfo is not None:
+            raise ValueError("timestamps must be naive UTC datetimes")
+        return value
+
+
+def to_analysis_job_enqueue_response(job: Any) -> AnalysisJobEnqueueResponse:
+    """Build the enqueue response from a real ``Job`` row.
+
+    Reads actual ``job.job_kind`` and ``job.job_type`` (so an unrelated job
+    fails validation instead of inheriting response defaults), persists status
+    and timestamps unchanged, and validates the payload through
+    ``AnalysisRunPayload``. Never invents findings, status, or results.
+    """
+    payload = AnalysisRunPayload.model_validate(job.payload)
+    return AnalysisJobEnqueueResponse(
+        job_id=job.id,
+        job_kind=job.job_kind,
+        job_type=job.job_type,
+        repository_id=payload.repository_id,
+        commit_sha=payload.commit_sha,
+        status=job.status,
+        attempts=job.attempts,
+        max_attempts=job.max_attempts,
+        available_at=job.available_at,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+    )
 
 
 class FileReconciliationReport(_StrictModel):
@@ -379,6 +464,7 @@ __all__ = [
     "AnalysisCategory",
     "AnalysisIssue",
     "AnalysisIssueCode",
+    "AnalysisJobEnqueueResponse",
     "AnalysisOutcome",
     "AnalysisRequest",
     "AnalysisRunRequest",
@@ -389,6 +475,7 @@ __all__ = [
     "BoundedAnalysisInput",
     "BoundedSourceFile",
     "Confidence",
+    "ExecutableJobStatus",
     "FileReconciliationReport",
     "FindingSource",
     "FindingStatus",
@@ -402,5 +489,6 @@ __all__ = [
     "ToolStatus",
     "ValidatedFinding",
     "canonical_json",
+    "to_analysis_job_enqueue_response",
     "validate_finding_path",
 ]
