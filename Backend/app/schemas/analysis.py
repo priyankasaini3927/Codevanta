@@ -79,6 +79,32 @@ class AnalysisRequest(_StrictModel):
     trigger_type: AnalysisTriggerType = "manual"
 
 
+class AnalysisRunRequest(_StrictModel):
+    """Strict API request body for queuing one ``analysis_run`` job.
+
+    Carries only the caller-specified target identity: the repository primary
+    key and an exact commit SHA. The requesting ``user_id`` is supplied by the
+    authenticated session in the API layer, never by the request body.
+    Authentication, ownership/installation checks, idempotency keys, and
+    enqueueing are separate API responsibilities; this model only validates
+    and normalizes the target fields through the shared repository-code
+    validators so the API, job payload, and persistence contracts stay aligned.
+    """
+
+    repository_id: str = Field(min_length=36, max_length=36)
+    commit_sha: str = Field(min_length=40, max_length=64)
+
+    @field_validator("repository_id")
+    @classmethod
+    def _validate_repository_id(cls, value: str) -> str:
+        return validate_repository_id(value)
+
+    @field_validator("commit_sha")
+    @classmethod
+    def _validate_commit_sha(cls, value: str) -> str:
+        return validate_commit_sha(value)
+
+
 class FileReconciliationReport(_StrictModel):
     """Proof that the Day 5 file universe exactly matches regenerated Day 6."""
 
@@ -355,6 +381,7 @@ __all__ = [
     "AnalysisIssueCode",
     "AnalysisOutcome",
     "AnalysisRequest",
+    "AnalysisRunRequest",
     "AnalysisSeverity",
     "AnalysisSummary",
     "AnalysisTriggerType",
