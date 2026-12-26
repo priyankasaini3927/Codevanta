@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
-from app.api.v1.auth import get_auth_service
+from app.api.dependencies import get_current_user
 from app.database.session import get_db
 from app.models.user import User
 from app.schemas.common import APIResponse
@@ -20,7 +20,6 @@ from app.schemas.repository import (
     RepositorySyncSummary,
     to_repository_response,
 )
-from app.services.auth_service import AuthService
 from app.services.github_api_client import GitHubApiClient
 from app.services.installation_service import InstallationService
 from app.services.repository_service import RepositoryService
@@ -28,15 +27,6 @@ from app.services.repository_service import RepositoryService
 router = APIRouter(prefix="/installations")
 
 _github_api_client_lock = threading.Lock()
-
-
-def get_current_user(
-    request: Request,
-    service: AuthService = Depends(get_auth_service),
-) -> User:
-    """Resolve the authenticated Codevanta user from the session cookie."""
-    session_token = request.cookies.get(service.settings.SESSION_COOKIE_NAME)
-    return service.validate_session(session_token)
 
 
 def get_installation_service(

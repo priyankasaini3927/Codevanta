@@ -1,10 +1,8 @@
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
-from app.api.v1.installations import (
-    get_current_user,
-    get_github_api_client,
-)
+from app.api.dependencies import get_current_user
+from app.api.v1.installations import get_github_api_client
 from app.database.session import get_db
 from app.models.user import User
 from app.schemas.common import APIResponse
