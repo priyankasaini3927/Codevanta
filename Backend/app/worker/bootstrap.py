@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from app.worker.analysis_run_handler import AnalysisRunHandler
 from app.worker.contracts import JobHandler
 from app.worker.registry import HandlerRegistry
 from app.worker.repo_snapshot_sync_handler import RepoSnapshotSyncHandler
@@ -17,7 +18,7 @@ from app.worker.repo_snapshot_sync_handler import RepoSnapshotSyncHandler
 def build_default_handlers() -> list[JobHandler]:
     """Return fresh default handler instances without external I/O."""
 
-    return [RepoSnapshotSyncHandler()]
+    return [RepoSnapshotSyncHandler(), AnalysisRunHandler()]
 
 
 def build_default_registry(

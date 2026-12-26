@@ -1,4 +1,4 @@
-"""Payload, M3 ownership, Day 5 snapshot, and M9 persistence boundaries for ``analysis_run``.
+"""Boundaries and production ``AnalysisRunHandler`` orchestration for ``analysis_run``.
 
 This module reuses the existing ``app.schemas.job.AnalysisRunPayload`` model as
 the single payload contract and converts invalid inputs into the documented safe
@@ -6,13 +6,11 @@ terminal ``analysis_invalid_payload`` failure. Ownership authorization delegates
 to the existing M3 predicate without duplicating its checks, and snapshot
 retrieval delegates to ``app.services.repository_snapshot_store.get``.
 
-The eventual handler execution sequence must call ``validate_analysis_run_ownership``
-before ``load_analysis_run_snapshot``. This module does not perform M4 lifecycle
-validation, GitHub/ref resolution, or any job lifecycle writes; Microtask 7
-delegates analysis execution to the existing ``CodeAnalysisService`` without
-duplicating the analysis engine, Microtask 8 validates that its result matches
-the exact validated payload identity, and Microtask 9 persists the terminal
-result atomically with job-level idempotency.
+The production ``AnalysisRunHandler`` composes the verified M1-M10 functions in
+contract order. It does not perform GitHub/ref resolution, duplicate validation,
+persistence, or failure mapping, and it never mutates worker ``jobs`` rows:
+lifecycle, lease ownership, retry policy, and fencing belong to the worker
+runtime.
 """
 
 from __future__ import annotations
@@ -46,7 +44,12 @@ from app.services.code_analysis_service import (
     CodeAnalysisService,
 )
 from app.services.code_understanding_service import CodeUnderstandingService
-from app.worker.contracts import JobExecutionResult, JobFailureClass, JobOutcome
+from app.worker.contracts import (
+    JobExecutionContext,
+    JobExecutionResult,
+    JobFailureClass,
+    JobOutcome,
+)
 from app.worker.errors import LeaseLostError, RetryableJobError, TerminalJobError
 from app.worker.repo_snapshot_ownership import (
     validate_repo_snapshot_ownership_in_session,
@@ -491,6 +494,94 @@ def handle_analysis_failure(
         raise analysis_persistence_error() from None
 
 
+class AnalysisRunHandler:
+    """Production ``analysis_run`` handler for the worker runtime.
+
+    Orchestrates the existing M1-M10 boundaries in contract order without
+    duplicating validation, engine, persistence, or failure-mapping logic:
+
+    1. defensively validate the claimed job payload (M2/M4 commit SHA rules);
+    2. validate repository ownership in a short read session (M3);
+    3. load the exact commit-pinned snapshot in a second short read session (M5);
+    4. run the Day 6/7 engine with no DB session or transaction held (M6/M7);
+    5. validate result identity and persist one terminal ``AnalysisRun`` with
+       same-job idempotency (M8/M9), recording engine-produced failed results
+       without findings through M10.
+
+    Construction is side-effect free. Optional keyword dependencies allow tests
+    to inject a controlled ``CodeUnderstandingService`` or ``CodeAnalysisService``
+    without touching production defaults. Safe ``TerminalJobError`` /
+    ``RetryableJobError``, ``LeaseLostError``, and unknown exceptions propagate
+    unchanged so the worker runtime retains its classification, retry, and
+    lease-fencing semantics. This handler never writes ``jobs`` rows.
+    """
+
+    job_type: str = "analysis_run"
+
+    def __init__(
+        self,
+        *,
+        understanding_service: CodeUnderstandingService | None = None,
+        analysis_service: CodeAnalysisService | None = None,
+    ) -> None:
+        self._understanding_service = understanding_service
+        self._analysis_service = analysis_service
+
+    def run(self, context: JobExecutionContext) -> JobExecutionResult:
+        """Execute one claimed ``analysis_run`` job and return a worker result."""
+
+        if not isinstance(context, JobExecutionContext):
+            raise TypeError("context must be a JobExecutionContext")
+
+        job = context.job
+        payload = validate_analysis_run_payload(job.payload)
+
+        validate_analysis_run_ownership(
+            session_factory=context.session_factory,
+            payload=payload,
+        )
+        snapshot = load_analysis_run_snapshot(
+            session_factory=context.session_factory,
+            payload=payload,
+        )
+
+        try:
+            result = execute_analysis_run_engine(
+                snapshot=snapshot,
+                understanding_service=self._understanding_service,
+                analysis_service=self._analysis_service,
+            )
+        except AnalysisExecutionError as exc:
+            handle_analysis_failure(
+                session_factory=context.session_factory,
+                payload=payload,
+                job_id=job.job_id,
+                failure=exc,
+                started_at=job.started_at,
+                clock=context.clock,
+            )
+            return JobExecutionResult(outcome=JobOutcome.SUCCEEDED)
+
+        if result.outcome == "failed":
+            handle_analysis_failure(
+                session_factory=context.session_factory,
+                payload=payload,
+                job_id=job.job_id,
+                result=result,
+                started_at=job.started_at,
+                clock=context.clock,
+            )
+            return JobExecutionResult(outcome=JobOutcome.SUCCEEDED)
+
+        persist_analysis_run_result(
+            session_factory=context.session_factory,
+            payload=payload,
+            result=result,
+            job_id=job.job_id,
+        )
+        return JobExecutionResult(outcome=JobOutcome.SUCCEEDED)
+
+
 __all__ = [
     "ANALYSIS_FAILED_CODE",
     "ANALYSIS_FAILED_MESSAGE",
@@ -503,6 +594,7 @@ __all__ = [
     "ANALYSIS_SNAPSHOT_INVALID_CODE",
     "ANALYSIS_SNAPSHOT_MESSAGE",
     "ANALYSIS_SNAPSHOT_MISSING_CODE",
+    "AnalysisRunHandler",
     "analysis_failed_error",
     "analysis_failure_error_code",
     "analysis_input_invalid_error",

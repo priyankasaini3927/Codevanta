@@ -8,6 +8,7 @@ import pytest
 
 from app.worker import __main__ as worker_main
 from app.worker import bootstrap
+from app.worker.analysis_run_handler import AnalysisRunHandler
 from app.worker.bootstrap import build_worker_registry
 from app.worker.contracts import JobExecutionContext, JobExecutionResult, JobOutcome
 from app.worker.registry import HandlerRegistry, HandlerRegistryError
@@ -26,12 +27,20 @@ def test_default_handlers_are_fresh_valid_instances() -> None:
     first = bootstrap.build_default_handlers()
     second = bootstrap.build_default_handlers()
 
-    assert len(first) == 1
-    assert isinstance(first[0], RepoSnapshotSyncHandler)
-    assert first[0] is not second[0]
-    assert type(first[0].job_type) is str
+    assert [type(handler) for handler in first] == [
+        RepoSnapshotSyncHandler,
+        AnalysisRunHandler,
+    ]
+    assert [type(handler) for handler in second] == [
+        RepoSnapshotSyncHandler,
+        AnalysisRunHandler,
+    ]
+    assert all(a is not b for a, b in zip(first, second, strict=True))
+    for handler in first:
+        assert type(handler.job_type) is str
+        assert callable(handler.run)
     assert first[0].job_type == "repo_snapshot_sync"
-    assert callable(first[0].run)
+    assert first[1].job_type == "analysis_run"
 
 
 def test_bootstrap_is_side_effect_free_at_import_and_construction() -> None:
@@ -51,14 +60,17 @@ def test_bootstrap_is_side_effect_free_at_import_and_construction() -> None:
     assert isinstance(handler, RepoSnapshotSyncHandler)
 
 
-def test_default_registry_registers_expected_handler() -> None:
+def test_default_registry_registers_expected_handlers() -> None:
     registry = bootstrap.build_default_registry()
 
     assert isinstance(registry, HandlerRegistry)
-    assert registry.get_handler("repo_snapshot_sync").job_type == "repo_snapshot_sync"
+    assert isinstance(
+        registry.get_handler("repo_snapshot_sync"), RepoSnapshotSyncHandler
+    )
+    assert isinstance(registry.get_handler("analysis_run"), AnalysisRunHandler)
 
     with pytest.raises(HandlerRegistryError):
-        registry.get_handler("analysis_run")
+        registry.get_handler("not_registered")
 
 
 def test_custom_handlers_replace_defaults() -> None:
