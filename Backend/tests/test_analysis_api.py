@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime
-from itertools import count
 
 import httpx
 import pytest
@@ -15,7 +15,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.dependencies import get_current_user
 from app.api.v1.analysis import (
-    get_analysis_run_enqueue_key,
+    build_analysis_run_idempotency_key,
     get_analysis_run_max_attempts,
 )
 from app.core.security import generate_csrf_token
@@ -26,7 +26,12 @@ from app.models.job import Job
 from app.models.repository import Repository
 from app.models.user import User
 from app.models.user_installation_access import UserInstallationAccess
+from app.schemas.analysis import canonical_json
 from app.services.code_analysis_service import CodeAnalysisService
+from app.services.job_enqueue_service import (
+    MAX_IDEMPOTENCY_KEY_LENGTH,
+    enqueue_executable_job,
+)
 from app.worker.analysis_run_handler import AnalysisRunHandler
 from app.worker.repo_snapshot_sync_handler import RepoSnapshotSyncHandler
 
@@ -119,19 +124,20 @@ def api_state(api_db):
     )
     api_db.add_all([user, other_user, installation, access, repository])
     api_db.commit()
-    return {"current": user, "other": other_user, "installation": installation}
+    return {
+        "user": user,
+        "current": user,
+        "other": other_user,
+        "installation": installation,
+    }
 
 
 @pytest.fixture
 def api_app(api_db, api_settings, api_state):
     application = create_app(api_settings)
-    keys = count(1)
     application.dependency_overrides[get_db] = lambda: api_db
     application.dependency_overrides[get_current_user] = lambda: api_state["current"]
     application.dependency_overrides[get_analysis_run_max_attempts] = lambda: 3
-    application.dependency_overrides[get_analysis_run_enqueue_key] = lambda: (
-        f"analysis-run:key-{next(keys)}"
-    )
     yield application
     application.dependency_overrides.clear()
 
@@ -196,7 +202,11 @@ def test_enqueue_analysis_run_succeeds_and_persists_queued_job(
         "user_id": USER_ID,
         "commit_sha": COMMIT_SHA,
     }
-    assert job.idempotency_key == "analysis-run:key-1"
+    assert job.idempotency_key == build_analysis_run_idempotency_key(
+        user_id=USER_ID,
+        repository_id=REPO_ID,
+        commit_sha=COMMIT_SHA,
+    )
     assert job.status == "queued"
     assert job.attempts == 0
     assert job.max_attempts == 3
@@ -323,18 +333,270 @@ def test_no_analysis_execution_or_github_calls_during_enqueue(
     assert jobs[0].status == "queued"
 
 
-def test_repeated_requests_enqueue_distinct_jobs_without_m8_idempotency(
-    api_client, api_db
+def test_repeated_equivalent_requests_resolve_to_one_job(api_client, api_db) -> None:
+    first = api_client.post(URL, json=_body(commit_sha=UPPERCASE_SHA))
+    second = api_client.post(URL, json=_body(commit_sha=COMMIT_SHA))
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json()["data"]["job_id"] == second.json()["data"]["job_id"]
+    assert len(_job_rows(api_db)) == 1
+
+
+# --- M8: deterministic idempotency ---
+
+
+def test_idempotency_key_is_stable_lowercase_and_bounded() -> None:
+    expected_digest = hashlib.sha256(
+        canonical_json([USER_ID, REPO_ID, COMMIT_SHA]).encode("utf-8")
+    ).hexdigest()
+    expected = f"analysis-run:{expected_digest}"
+
+    first = build_analysis_run_idempotency_key(
+        user_id=USER_ID,
+        repository_id=REPO_ID,
+        commit_sha=COMMIT_SHA,
+    )
+    second = build_analysis_run_idempotency_key(
+        user_id=USER_ID,
+        repository_id=REPO_ID,
+        commit_sha=COMMIT_SHA,
+    )
+
+    assert first == second == expected
+    assert first == first.lower()
+    assert 1 <= len(first) <= MAX_IDEMPOTENCY_KEY_LENGTH
+    assert first.startswith("analysis-run:")
+
+
+@pytest.mark.parametrize(
+    ("user_id", "repository_id", "commit_sha"),
+    [
+        (OTHER_USER_ID, REPO_ID, COMMIT_SHA),
+        (USER_ID, UNKNOWN_REPO_ID, COMMIT_SHA),
+        (USER_ID, REPO_ID, SHA256),
+        (USER_ID, REPO_ID, "c" * 40),
+    ],
+)
+def test_idempotency_key_differs_for_each_identity_field(
+    user_id, repository_id, commit_sha
+) -> None:
+    baseline = build_analysis_run_idempotency_key(
+        user_id=USER_ID,
+        repository_id=REPO_ID,
+        commit_sha=COMMIT_SHA,
+    )
+    candidate = build_analysis_run_idempotency_key(
+        user_id=user_id,
+        repository_id=repository_id,
+        commit_sha=commit_sha,
+    )
+
+    assert candidate != baseline
+
+
+def test_repeated_identical_api_requests_return_same_persisted_job(
+    api_client, api_db, api_engine
 ) -> None:
     first = api_client.post(URL, json=_body())
     second = api_client.post(URL, json=_body())
 
     assert first.status_code == 200, first.text
     assert second.status_code == 200, second.text
-    assert first.json()["data"]["job_id"] != second.json()["data"]["job_id"]
+    assert first.json() == second.json()
+
+    # Read from an independent session to prove the endpoint committed.
+    with sessionmaker(bind=api_engine, expire_on_commit=False)() as fresh:
+        jobs = list(fresh.scalars(select(Job)).all())
+    assert len(jobs) == 1
+    assert jobs[0].id == first.json()["data"]["job_id"]
+    assert jobs[0].idempotency_key == build_analysis_run_idempotency_key(
+        user_id=USER_ID,
+        repository_id=REPO_ID,
+        commit_sha=COMMIT_SHA,
+    )
+
+
+def test_key_and_job_are_stable_across_application_restarts(
+    api_db, api_settings, api_state
+) -> None:
+    def _client_for_restart() -> TestClient:
+        application = create_app(api_settings)
+        application.dependency_overrides[get_db] = lambda: api_db
+        application.dependency_overrides[get_current_user] = lambda: api_state[
+            "current"
+        ]
+        return TestClient(application, raise_server_exceptions=False)
+
+    first_client = _client_for_restart()
+    try:
+        first = first_client.post(URL, json=_body(commit_sha=UPPERCASE_SHA))
+    finally:
+        first_client.close()
+    second_client = _client_for_restart()
+    try:
+        second = second_client.post(URL, json=_body(commit_sha=COMMIT_SHA))
+    finally:
+        second_client.close()
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json()["data"]["job_id"] == second.json()["data"]["job_id"]
+    assert len(_job_rows(api_db)) == 1
+
+
+def test_different_identities_enqueue_independently(
+    api_client, api_db, api_state
+) -> None:
+    api_db.add_all(
+        [
+            UserInstallationAccess(
+                id="access-2",
+                user_id=OTHER_USER_ID,
+                installation_id=INSTALLATION_ID,
+                access_role="owner",
+            ),
+            Repository(
+                id=UNKNOWN_REPO_ID,
+                installation_id=INSTALLATION_ID,
+                github_repo_id=5002,
+                name="second",
+                full_name="octo/second",
+                repo_url="https://github.com/octo/second",
+                default_branch="main",
+            ),
+        ]
+    )
+    api_db.commit()
+
+    baseline = api_client.post(URL, json=_body())
+    api_state["current"] = api_state["other"]
+    other_user = api_client.post(URL, json=_body())
+    api_state["current"] = api_state["user"]
+    other_repo = api_client.post(URL, json=_body(repository_id=UNKNOWN_REPO_ID))
+    other_sha = api_client.post(URL, json=_body(commit_sha=SHA256))
+
+    for response in (baseline, other_user, other_repo, other_sha):
+        assert response.status_code == 200, response.text
+    job_ids = [
+        response.json()["data"]["job_id"]
+        for response in (
+            baseline,
+            other_user,
+            other_repo,
+            other_sha,
+        )
+    ]
+    assert len(set(job_ids)) == 4
+
     jobs = _job_rows(api_db)
-    assert len(jobs) == 2
+    assert len(jobs) == 4
     assert {job.idempotency_key for job in jobs} == {
-        "analysis-run:key-1",
-        "analysis-run:key-2",
+        build_analysis_run_idempotency_key(
+            user_id=USER_ID,
+            repository_id=REPO_ID,
+            commit_sha=COMMIT_SHA,
+        ),
+        build_analysis_run_idempotency_key(
+            user_id=OTHER_USER_ID,
+            repository_id=REPO_ID,
+            commit_sha=COMMIT_SHA,
+        ),
+        build_analysis_run_idempotency_key(
+            user_id=USER_ID,
+            repository_id=UNKNOWN_REPO_ID,
+            commit_sha=COMMIT_SHA,
+        ),
+        build_analysis_run_idempotency_key(
+            user_id=USER_ID,
+            repository_id=REPO_ID,
+            commit_sha=SHA256,
+        ),
     }
+    assert {tuple(sorted(job.payload.items())) for job in jobs} == {
+        tuple(
+            sorted(
+                {
+                    "repository_id": REPO_ID,
+                    "user_id": USER_ID,
+                    "commit_sha": COMMIT_SHA,
+                }.items()
+            )
+        ),
+        tuple(
+            sorted(
+                {
+                    "repository_id": REPO_ID,
+                    "user_id": OTHER_USER_ID,
+                    "commit_sha": COMMIT_SHA,
+                }.items()
+            )
+        ),
+        tuple(
+            sorted(
+                {
+                    "repository_id": UNKNOWN_REPO_ID,
+                    "user_id": USER_ID,
+                    "commit_sha": COMMIT_SHA,
+                }.items()
+            )
+        ),
+        tuple(
+            sorted(
+                {
+                    "repository_id": REPO_ID,
+                    "user_id": USER_ID,
+                    "commit_sha": SHA256,
+                }.items()
+            )
+        ),
+    }
+
+
+def test_same_key_different_payload_conflict_returns_409_and_rolls_back(
+    api_client, api_db
+) -> None:
+    conflicting_key = build_analysis_run_idempotency_key(
+        user_id=USER_ID,
+        repository_id=REPO_ID,
+        commit_sha=COMMIT_SHA,
+    )
+    enqueue_executable_job(
+        api_db,
+        "analysis_run",
+        {
+            "repository_id": REPO_ID,
+            "user_id": OTHER_USER_ID,
+            "commit_sha": COMMIT_SHA,
+        },
+        conflicting_key,
+        3,
+    )
+    api_db.commit()
+    original_job_id = _job_rows(api_db)[0].id
+
+    # Pending, uncommitted state in the caller's session must be rolled back
+    # when the endpoint's enqueue fails.
+    api_db.add(
+        Repository(
+            id="99999999-9999-4999-8999-999999999999",
+            installation_id=INSTALLATION_ID,
+            github_repo_id=5003,
+            name="rolled-back",
+            full_name="octo/rolled-back",
+            repo_url="https://github.com/octo/rolled-back",
+            default_branch="main",
+        )
+    )
+
+    response = api_client.post(URL, json=_body())
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "job_idempotency_conflict"
+    jobs = _job_rows(api_db)
+    assert len(jobs) == 1
+    assert jobs[0].id == original_job_id
+    assert (
+        api_db.scalar(select(Repository).where(Repository.name == "rolled-back"))
+        is None
+    )

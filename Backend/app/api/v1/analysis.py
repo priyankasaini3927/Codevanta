@@ -8,7 +8,7 @@ invokes worker handlers.
 
 from __future__ import annotations
 
-from uuid import uuid4
+import hashlib
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
@@ -19,6 +19,7 @@ from app.models.user import User
 from app.schemas.analysis import (
     AnalysisJobEnqueueResponse,
     AnalysisRunRequest,
+    canonical_json,
     to_analysis_job_enqueue_response,
 )
 from app.schemas.common import APIResponse
@@ -31,6 +32,7 @@ from app.services.repository_installation_service import (
 router = APIRouter(prefix="/analysis")
 
 _DEFAULT_MAX_ATTEMPTS = 3
+ANALYSIS_RUN_IDEMPOTENCY_NAMESPACE = "analysis-run"
 
 
 def get_analysis_run_max_attempts() -> int:
@@ -38,14 +40,24 @@ def get_analysis_run_max_attempts() -> int:
     return _DEFAULT_MAX_ATTEMPTS
 
 
-def get_analysis_run_enqueue_key() -> str:
-    """Return a fresh namespaced enqueue key for one ``analysis_run`` request.
+def build_analysis_run_idempotency_key(
+    *,
+    user_id: str,
+    repository_id: str,
+    commit_sha: str,
+) -> str:
+    """Return the stable namespaced key for one authenticated analysis identity.
 
-    Deterministic idempotency is intentionally deferred to M8; M7 uses a unique
-    key per request so ``enqueue_executable_job``'s required key does not
-    preempt the M8 idempotency contract.
+    The identity tuple uses the authenticated ``user_id``, the validated
+    lowercase ``repository_id``, and the normalized lowercase ``commit_sha``.
+    Hashing its canonical JSON representation produces a fixed-length lowercase
+    hex value (76 characters total, well below ``MAX_IDEMPOTENCY_KEY_LENGTH`` =
+    255) with no delimiter ambiguity or process-local state, so identical
+    identities resolve to the same key across requests and restarts.
     """
-    return f"analysis-run:{uuid4()}"
+    identity = canonical_json([user_id, repository_id, commit_sha])
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return f"{ANALYSIS_RUN_IDEMPOTENCY_NAMESPACE}:{digest}"
 
 
 @router.post("/runs", response_model=APIResponse[AnalysisJobEnqueueResponse])
@@ -54,7 +66,6 @@ def enqueue_analysis_run(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     max_attempts: int = Depends(get_analysis_run_max_attempts),
-    enqueue_key: str = Depends(get_analysis_run_enqueue_key),
 ) -> APIResponse[AnalysisJobEnqueueResponse]:
     """Authorize the target and enqueue one ``analysis_run`` job."""
 
@@ -69,6 +80,11 @@ def enqueue_analysis_run(
             repository_id=payload.repository_id,
         )
 
+        enqueue_key = build_analysis_run_idempotency_key(
+            user_id=user.id,
+            repository_id=payload.repository_id,
+            commit_sha=payload.commit_sha,
+        )
         job = enqueue_executable_job(
             db,
             "analysis_run",
