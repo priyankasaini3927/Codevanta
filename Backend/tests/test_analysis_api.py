@@ -22,6 +22,7 @@ from app.api.v1.analysis import (
 from app.core.security import generate_csrf_token
 from app.database.session import get_db
 from app.main import create_app
+from app.models.analysis_run import AnalysisRun
 from app.models.github_installation import GitHubInstallation
 from app.models.job import Job
 from app.models.repository import Repository
@@ -83,6 +84,7 @@ def api_engine():
         UserInstallationAccess.__table__,
         Repository.__table__,
         Job.__table__,
+        AnalysisRun.__table__,
     ):
         table.create(engine)
     try:
@@ -251,7 +253,7 @@ def test_unauthenticated_request_is_rejected(
     def _forbid(*args, **kwargs):
         pytest.fail("Enqueue or GitHub call attempted without authentication")
 
-    monkeypatch.setattr(analysis_api, "enqueue_executable_job", _forbid)
+    monkeypatch.setattr(analysis_api, "enqueue_analysis_run_service", _forbid)
     monkeypatch.setattr(httpx.Client, "send", _forbid)
     monkeypatch.setattr(httpx.AsyncClient, "send", _forbid)
 
@@ -278,7 +280,7 @@ def test_real_session_authentication_rejections_do_not_enqueue(
     def _forbid(*args, **kwargs):
         pytest.fail("Enqueue or GitHub call attempted without valid auth")
 
-    monkeypatch.setattr(analysis_api, "enqueue_executable_job", _forbid)
+    monkeypatch.setattr(analysis_api, "enqueue_analysis_run_service", _forbid)
     monkeypatch.setattr(httpx.Client, "send", _forbid)
     monkeypatch.setattr(httpx.AsyncClient, "send", _forbid)
 
@@ -328,7 +330,7 @@ def test_csrf_is_enforced_when_session_cookie_is_present(
     def _forbid(*args, **kwargs):
         pytest.fail("GitHub call attempted during DB-only authorization")
 
-    real_enqueue = analysis_api.enqueue_executable_job
+    real_enqueue = analysis_api.enqueue_analysis_run_service
     reject_enqueue = True
 
     def _guard_enqueue(*args, **kwargs):
@@ -336,7 +338,7 @@ def test_csrf_is_enforced_when_session_cookie_is_present(
             pytest.fail("Enqueue attempted after CSRF rejection")
         return real_enqueue(*args, **kwargs)
 
-    monkeypatch.setattr(analysis_api, "enqueue_executable_job", _guard_enqueue)
+    monkeypatch.setattr(analysis_api, "enqueue_analysis_run_service", _guard_enqueue)
     monkeypatch.setattr(httpx.Client, "send", _forbid)
     monkeypatch.setattr(httpx.AsyncClient, "send", _forbid)
 
@@ -358,13 +360,13 @@ def test_repository_ownership_rejection(
     api_client, api_db, api_state, monkeypatch
 ) -> None:
     calls = {"count": 0}
-    real_enqueue = analysis_api.enqueue_executable_job
+    real_enqueue = analysis_api.enqueue_analysis_run_service
 
     def _counting_enqueue(*args, **kwargs):
         calls["count"] += 1
         return real_enqueue(*args, **kwargs)
 
-    monkeypatch.setattr(analysis_api, "enqueue_executable_job", _counting_enqueue)
+    monkeypatch.setattr(analysis_api, "enqueue_analysis_run_service", _counting_enqueue)
     monkeypatch.setattr(
         httpx.Client,
         "send",
@@ -396,7 +398,7 @@ def test_inactive_installation_rejection(
 ) -> None:
     monkeypatch.setattr(
         analysis_api,
-        "enqueue_executable_job",
+        "enqueue_analysis_run_service",
         lambda *args, **kwargs: pytest.fail("Enqueue attempted for inactive install"),
     )
     monkeypatch.setattr(
@@ -445,7 +447,7 @@ def test_missing_installation_association_is_rejected_without_enqueue(
 
     monkeypatch.setattr(
         analysis_api,
-        "enqueue_executable_job",
+        "enqueue_analysis_run_service",
         lambda *args, **kwargs: pytest.fail("Enqueue attempted for missing install"),
     )
     monkeypatch.setattr(

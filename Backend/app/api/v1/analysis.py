@@ -1,9 +1,9 @@
 """Authenticated API endpoint for enqueueing ``analysis_run`` jobs.
 
 This module only validates the request contract, authorizes the target
-repository, checks the installation lifecycle, and inserts one durable queued
-job. It never executes analysis, retrieves repository files, calls GitHub, or
-invokes worker handlers.
+repository, checks the installation lifecycle, and orchestrates one durable
+queued job and its AnalysisRun row. It never executes analysis, retrieves
+repository files, calls GitHub, or invokes worker handlers.
 """
 
 from __future__ import annotations
@@ -23,7 +23,9 @@ from app.schemas.analysis import (
     to_analysis_job_enqueue_response,
 )
 from app.schemas.common import APIResponse
-from app.services.job_enqueue_service import enqueue_executable_job
+from app.services.analysis_run_enqueue_service import (
+    enqueue_analysis_run as enqueue_analysis_run_service,
+)
 from app.services.repository_access_service import require_repository_access
 from app.services.repository_installation_service import (
     require_active_repository_installation,
@@ -85,16 +87,13 @@ def enqueue_analysis_run(
             repository_id=payload.repository_id,
             commit_sha=payload.commit_sha,
         )
-        job = enqueue_executable_job(
+        job = enqueue_analysis_run_service(
             db,
-            "analysis_run",
-            {
-                "repository_id": payload.repository_id,
-                "user_id": user.id,
-                "commit_sha": payload.commit_sha,
-            },
-            enqueue_key,
-            max_attempts,
+            repository_id=payload.repository_id,
+            user_id=user.id,
+            commit_sha=payload.commit_sha,
+            idempotency_key=enqueue_key,
+            max_attempts=max_attempts,
         )
         response = to_analysis_job_enqueue_response(job)
         db.commit()
