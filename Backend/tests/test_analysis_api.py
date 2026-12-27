@@ -1198,3 +1198,183 @@ def test_missing_and_inaccessible_analysis_run_status_are_indistinguishable(
         assert envelope["error"]["details"] is None
 
     assert missing.json() == inaccessible.json()
+
+
+# --- Day 9 / M9: GET status authorization ---
+
+
+def test_get_analysis_run_status_requires_authentication(
+    api_client, api_db, api_settings, monkeypatch
+) -> None:
+    def _forbid(*args, **kwargs):
+        pytest.fail("Status lookup attempted without authentication")
+
+    enqueued = api_client.post(URL, json=_body())
+    assert enqueued.status_code == 200, enqueued.text
+    job_id = _job_rows(api_db)[0].id
+
+    monkeypatch.setattr(analysis_api, "get_accessible_analysis_run_and_job", _forbid)
+
+    application = create_app(api_settings)
+    application.dependency_overrides[get_db] = lambda: api_db
+    client = TestClient(application, raise_server_exceptions=False)
+    try:
+        response = client.get(f"{URL}/{job_id}")
+    finally:
+        application.dependency_overrides.clear()
+
+    assert response.status_code == 401
+    envelope = response.json()
+    assert envelope["success"] is False
+    assert envelope["data"] is None
+    assert envelope["message"] == "Authentication is required."
+    assert envelope["error"]["code"] == "unauthorized"
+    assert envelope["error"]["message"] == "Authentication is required."
+    assert envelope["error"]["details"] is None
+
+
+@pytest.mark.parametrize(
+    "session_state",
+    ["missing", "invalid", "expired", "revoked"],
+)
+def test_real_session_authentication_rejections_on_get_status(
+    api_client, api_db, api_settings, api_state, monkeypatch, session_state
+) -> None:
+    def _forbid(*args, **kwargs):
+        pytest.fail("Status lookup attempted without a valid session")
+
+    enqueued = api_client.post(URL, json=_body())
+    assert enqueued.status_code == 200, enqueued.text
+    job_id = _job_rows(api_db)[0].id
+
+    monkeypatch.setattr(analysis_api, "get_accessible_analysis_run_and_job", _forbid)
+
+    application = create_app(api_settings)
+    application.dependency_overrides[get_db] = lambda: api_db
+    client = TestClient(application, raise_server_exceptions=False)
+    try:
+        service = AuthService(db=api_db, settings=api_settings)
+        raw_token = service._create_session(api_state["user"])
+        cookie_value = raw_token
+        headers: dict[str, str] = {}
+
+        if session_state == "missing":
+            cookie_value = None
+        elif session_state == "invalid":
+            cookie_value = "not-a-real-session-token"
+        elif session_state == "expired":
+            stored = api_db.scalar(
+                select(UserSession).where(UserSession.user_id == api_state["user"].id)
+            )
+            assert stored is not None
+            stored.expires_at = service._now() - timedelta(seconds=1)
+            api_db.commit()
+        elif session_state == "revoked":
+            service.logout(raw_token)
+
+        if cookie_value is not None:
+            client.cookies.set(api_settings.SESSION_COOKIE_NAME, cookie_value)
+            csrf = generate_csrf_token(cookie_value, api_settings.TOKEN_ENCRYPTION_KEY)
+            client.cookies.set(api_settings.CSRF_COOKIE_NAME, csrf)
+            headers["X-CSRF-Token"] = csrf
+
+        response = client.get(f"{URL}/{job_id}", headers=headers)
+    finally:
+        application.dependency_overrides.clear()
+
+    assert response.status_code == 401
+    envelope = response.json()
+    assert envelope["success"] is False
+    assert envelope["data"] is None
+    assert envelope["error"]["code"] == "unauthorized"
+    assert envelope["error"]["message"] == "Authentication is required."
+
+
+def test_get_analysis_run_status_authorizes_via_installation_access_not_job_payload(
+    api_client, api_db, api_state
+) -> None:
+    enqueued = api_client.post(URL, json=_body())
+    assert enqueued.status_code == 200, enqueued.text
+    jobs = _job_rows(api_db)
+    assert len(jobs) == 1
+    job_id = jobs[0].id
+    assert jobs[0].payload["user_id"] == USER_ID
+
+    # Grant the second user access to the same installation while the job's
+    # payload still names the first user as its enqueuer.
+    api_db.add(
+        UserInstallationAccess(
+            id="access-other-same-installation",
+            user_id=OTHER_USER_ID,
+            installation_id=INSTALLATION_ID,
+            access_role="member",
+        )
+    )
+    api_db.commit()
+    api_state["current"] = api_state["other"]
+
+    response = api_client.get(f"{URL}/{job_id}")
+
+    assert response.status_code == 200, response.text
+    envelope = response.json()
+    assert envelope["success"] is True
+    assert envelope["error"] is None
+    assert envelope["data"]["job_id"] == job_id
+
+
+def test_revoked_installation_access_hides_existing_status(
+    api_client, api_db, api_state
+) -> None:
+    enqueued = api_client.post(URL, json=_body())
+    assert enqueued.status_code == 200, enqueued.text
+    job_id = _job_rows(api_db)[0].id
+
+    before = api_client.get(f"{URL}/{job_id}")
+    assert before.status_code == 200, before.text
+
+    access = api_db.scalar(
+        select(UserInstallationAccess).where(
+            UserInstallationAccess.user_id == USER_ID,
+            UserInstallationAccess.installation_id == INSTALLATION_ID,
+        )
+    )
+    assert access is not None
+    api_db.delete(access)
+    api_db.commit()
+
+    response = api_client.get(f"{URL}/{job_id}")
+
+    assert response.status_code == 404
+    envelope = response.json()
+    assert envelope["success"] is False
+    assert envelope["data"] is None
+    assert envelope["message"] == "Requested resource was not found."
+    assert envelope["error"]["code"] == "not_found"
+    assert envelope["error"]["message"] == "Requested resource was not found."
+    assert envelope["error"]["details"] is None
+
+
+def test_get_analysis_run_status_accepts_valid_session_cookie_without_csrf(
+    api_client, api_db, api_settings, api_state
+) -> None:
+    enqueued = api_client.post(URL, json=_body())
+    assert enqueued.status_code == 200, enqueued.text
+    job_id = _job_rows(api_db)[0].id
+
+    service = AuthService(db=api_db, settings=api_settings)
+    raw_token = service._create_session(api_state["user"])
+
+    application = create_app(api_settings)
+    application.dependency_overrides[get_db] = lambda: api_db
+    client = TestClient(application, raise_server_exceptions=False)
+    try:
+        client.cookies.set(api_settings.SESSION_COOKIE_NAME, raw_token)
+        response = client.get(f"{URL}/{job_id}")
+    finally:
+        application.dependency_overrides.clear()
+
+    assert response.status_code == 200, response.text
+    envelope = response.json()
+    assert envelope["success"] is True
+    assert envelope["error"] is None
+    assert envelope["data"]["job_id"] == job_id
