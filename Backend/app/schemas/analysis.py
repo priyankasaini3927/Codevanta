@@ -117,6 +117,8 @@ ExecutableJobStatus = Literal[
     "exhausted",
 ]
 
+AnalysisRunStatus = Literal["queued", "succeeded", "failed"]
+
 
 class AnalysisJobEnqueueResponse(_StrictModel):
     """Strict, closed representation of one ``analysis_run`` job after enqueue.
@@ -188,6 +190,41 @@ def to_analysis_job_enqueue_response(job: Any) -> AnalysisJobEnqueueResponse:
         created_at=job.created_at,
         updated_at=job.updated_at,
     )
+
+
+class AnalysisRunStatusResponse(_StrictModel):
+    """Strict, closed status representation of one ``analysis_run`` job.
+
+    Combines the executable ``jobs`` row status/attempt counters with the
+    corresponding ``analysis_runs`` status when one exists. ``analysis_status``
+    is ``None`` until an AnalysisRun row has reached ``queued``, ``succeeded``,
+    or ``failed``. Timestamps and status mapping are separate later contracts.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    job_id: str = Field(min_length=36, max_length=36)
+    repository_id: str = Field(min_length=36, max_length=36)
+    commit_sha: str = Field(min_length=40, max_length=64)
+    job_status: ExecutableJobStatus
+    analysis_status: AnalysisRunStatus | None
+    attempts: int = Field(ge=0)
+    max_attempts: int = Field(ge=1, le=MAX_ATTEMPTS)
+
+    @field_validator("job_id")
+    @classmethod
+    def _validate_job_id(cls, value: str) -> str:
+        return validate_canonical_uuid(value, field_name="job_id")
+
+    @field_validator("repository_id")
+    @classmethod
+    def _validate_repository_id(cls, value: str) -> str:
+        return validate_repository_id(value)
+
+    @field_validator("commit_sha")
+    @classmethod
+    def _validate_commit_sha(cls, value: str) -> str:
+        return validate_commit_sha(value)
 
 
 class FileReconciliationReport(_StrictModel):
@@ -468,6 +505,8 @@ __all__ = [
     "AnalysisOutcome",
     "AnalysisRequest",
     "AnalysisRunRequest",
+    "AnalysisRunStatus",
+    "AnalysisRunStatusResponse",
     "AnalysisSeverity",
     "AnalysisSummary",
     "AnalysisTriggerType",
