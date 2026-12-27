@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
+from app.core.exceptions import NotFoundError
 from app.database.session import get_db
 from app.models.user import User
 from app.schemas.analysis import (
@@ -110,15 +111,6 @@ def enqueue_analysis_run(
     return APIResponse.ok(data=response)
 
 
-class _AnalysisStatusLookupMissPlaceholder(RuntimeError):
-    """Temporary internal placeholder for a missing or inaccessible status lookup.
-
-    M8 owns the final missing-record / indistinguishable not-found HTTP error
-    contract. This placeholder intentionally avoids inventing that behavior in
-    M4; the status endpoint does not duplicate authorization or mapping logic.
-    """
-
-
 @router.get("/runs/{job_id}", response_model=APIResponse[AnalysisRunStatusResponse])
 def get_analysis_run_status(
     job_id: str,
@@ -129,8 +121,7 @@ def get_analysis_run_status(
 
     found = get_accessible_analysis_run_and_job(db, user=user, job_id=job_id)
     if found is None:
-        # M8 replaces this internal placeholder with the final HTTP error.
-        raise _AnalysisStatusLookupMissPlaceholder(job_id)
+        raise NotFoundError()
     analysis_run, job = found
     response = build_analysis_run_status_response(analysis_run, job)
     return APIResponse.ok(data=response)

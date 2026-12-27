@@ -1168,3 +1168,33 @@ def test_get_analysis_run_status_returns_queued_initial_state(
     assert datetime.fromisoformat(data["created_at"]).tzinfo is None
     assert data["started_at"] is None
     assert data["completed_at"] is None
+
+
+# --- Day 9 / M8: missing-record handling ---
+
+
+def test_missing_and_inaccessible_analysis_run_status_are_indistinguishable(
+    api_client, api_db, api_state
+) -> None:
+    enqueue = api_client.post(URL, json=_body(commit_sha=UPPERCASE_SHA))
+    assert enqueue.status_code == 200, enqueue.text
+    jobs = _job_rows(api_db)
+    assert len(jobs) == 1
+    job_id = jobs[0].id
+
+    missing = api_client.get(f"{URL}/66666666-6666-4666-8666-666666666666")
+
+    api_state["current"] = api_state["other"]
+    inaccessible = api_client.get(f"{URL}/{job_id}")
+
+    for response in (missing, inaccessible):
+        assert response.status_code == 404
+        envelope = response.json()
+        assert envelope["success"] is False
+        assert envelope["data"] is None
+        assert envelope["message"] == "Requested resource was not found."
+        assert envelope["error"]["code"] == "not_found"
+        assert envelope["error"]["message"] == "Requested resource was not found."
+        assert envelope["error"]["details"] is None
+
+    assert missing.json() == inaccessible.json()
