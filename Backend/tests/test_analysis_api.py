@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -174,6 +175,10 @@ def _body(**overrides: object) -> dict[str, object]:
 
 def _job_rows(api_db: Session) -> list[Job]:
     return list(api_db.scalars(select(Job)).all())
+
+
+def _analysis_run_rows(api_db: Session) -> list[AnalysisRun]:
+    return list(api_db.scalars(select(AnalysisRun)).all())
 
 
 def test_enqueue_analysis_run_succeeds_and_persists_queued_job(
@@ -910,3 +915,208 @@ def test_same_key_different_payload_conflict_returns_409_and_rolls_back(
         api_db.scalar(select(Repository).where(Repository.name == "rolled-back"))
         is None
     )
+
+
+# --- M8: AnalysisRun atomicity and API-to-orchestration transaction boundary ---
+
+
+def _committed_rows(api_engine):
+    """Read committed rows through an independent session."""
+    with sessionmaker(bind=api_engine, expire_on_commit=False)() as fresh:
+        return (
+            list(fresh.scalars(select(Job)).all()),
+            list(fresh.scalars(select(AnalysisRun)).all()),
+        )
+
+
+def test_successful_request_commits_one_job_and_one_queued_analysis_run(
+    api_client, api_db, api_engine
+) -> None:
+    response = api_client.post(URL, json=_body())
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    # Job-only response contract: no analysis_run_id or run metadata leaked.
+    assert set(data) == {
+        "job_id",
+        "job_kind",
+        "job_type",
+        "repository_id",
+        "commit_sha",
+        "status",
+        "attempts",
+        "max_attempts",
+        "available_at",
+        "created_at",
+        "updated_at",
+    }
+    assert "analysis_run_id" not in response.text
+
+    jobs, runs = _committed_rows(api_engine)
+    assert len(jobs) == 1
+    assert len(runs) == 1
+    job, run = jobs[0], runs[0]
+    assert data["job_id"] == job.id == run.job_id
+    assert job.payload == {
+        "repository_id": REPO_ID,
+        "user_id": USER_ID,
+        "commit_sha": COMMIT_SHA,
+    }
+    assert job.idempotency_key == build_analysis_run_idempotency_key(
+        user_id=USER_ID,
+        repository_id=REPO_ID,
+        commit_sha=COMMIT_SHA,
+    )
+    assert run.repository_id == REPO_ID
+    assert run.commit_sha == COMMIT_SHA
+    assert run.status == "queued"
+    assert run.trigger_type == "manual"
+    assert run.started_at is None
+    assert run.completed_at is None
+    assert run.error_message is None
+    assert len(_job_rows(api_db)) == 1
+    assert len(_analysis_run_rows(api_db)) == 1
+
+
+def test_duplicate_request_returns_existing_job_without_duplicate_analysis_run(
+    api_client, api_engine
+) -> None:
+    first = api_client.post(URL, json=_body())
+    second = api_client.post(URL, json=_body())
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert second.json() == first.json()
+
+    jobs, runs = _committed_rows(api_engine)
+    assert len(jobs) == 1
+    assert len(runs) == 1
+    assert runs[0].job_id == jobs[0].id == first.json()["data"]["job_id"]
+    assert runs[0].status == "queued"
+
+
+def test_idempotency_conflict_preserves_existing_job_and_analysis_run(
+    api_client, api_db, api_engine
+) -> None:
+    conflicting_key = build_analysis_run_idempotency_key(
+        user_id=USER_ID,
+        repository_id=REPO_ID,
+        commit_sha=COMMIT_SHA,
+    )
+    existing_job = enqueue_executable_job(
+        api_db,
+        "analysis_run",
+        {
+            "repository_id": REPO_ID,
+            "user_id": OTHER_USER_ID,
+            "commit_sha": COMMIT_SHA,
+        },
+        conflicting_key,
+        3,
+    )
+    existing_run = AnalysisRun(
+        id="66666666-6666-4666-8666-666666666666",
+        job_id=existing_job.id,
+        repository_id=REPO_ID,
+        commit_sha=COMMIT_SHA,
+        status="queued",
+        trigger_type="manual",
+    )
+    api_db.add(existing_run)
+    api_db.commit()
+
+    response = api_client.post(URL, json=_body())
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "job_idempotency_conflict"
+    jobs, runs = _committed_rows(api_engine)
+    assert len(jobs) == 1
+    assert len(runs) == 1
+    assert jobs[0].id == existing_job.id
+    assert runs[0].id == existing_run.id
+    assert runs[0].job_id == existing_job.id
+    assert runs[0].status == "queued"
+
+
+def test_orchestration_failure_rolls_back_job_and_analysis_run(
+    api_client, api_db, api_engine, monkeypatch
+) -> None:
+    real_service = analysis_api.enqueue_analysis_run_service
+
+    def _failing_service(db, **kwargs):
+        real_service(db, **kwargs)
+        # Prove both rows were created in the caller's transaction before failure.
+        assert len(list(db.scalars(select(Job)).all())) == 1
+        assert len(list(db.scalars(select(AnalysisRun)).all())) == 1
+        assert db.in_transaction()
+        raise RuntimeError("controlled orchestration failure after row creation")
+
+    monkeypatch.setattr(analysis_api, "enqueue_analysis_run_service", _failing_service)
+
+    response = api_client.post(URL, json=_body())
+
+    assert response.status_code == 500
+    jobs, runs = _committed_rows(api_engine)
+    assert jobs == []
+    assert runs == []
+
+
+def test_outer_commit_failure_rolls_back_job_and_analysis_run(
+    api_client, api_db, api_engine
+) -> None:
+    def _fail_commit(conn):
+        raise RuntimeError("controlled outer commit failure")
+
+    event.listen(api_engine, "commit", _fail_commit)
+    try:
+        response = api_client.post(URL, json=_body())
+    finally:
+        event.remove(api_engine, "commit", _fail_commit)
+
+    assert response.status_code == 500
+    assert not api_db.in_transaction()
+    jobs, runs = _committed_rows(api_engine)
+    assert jobs == []
+    assert runs == []
+
+
+def test_api_owns_outer_transaction_and_orchestration_does_not_control_it(
+    api_client, api_db, api_engine, monkeypatch
+) -> None:
+    real_service = analysis_api.enqueue_analysis_run_service
+    observed: dict[str, object] = {}
+
+    def _boundary_service(db, **kwargs):
+        observed["same_session"] = db is api_db
+        observed["in_transaction"] = db.in_transaction()
+        with (
+            patch.object(db, "commit", side_effect=AssertionError("service committed")),
+            patch.object(
+                db, "rollback", side_effect=AssertionError("service rolled back")
+            ),
+            patch.object(db, "close", side_effect=AssertionError("service closed db")),
+        ):
+            job = real_service(db, **kwargs)
+        observed["still_in_transaction"] = db.in_transaction()
+        return job
+
+    monkeypatch.setattr(analysis_api, "enqueue_analysis_run_service", _boundary_service)
+
+    with (
+        patch.object(api_db, "commit", wraps=api_db.commit) as commit_spy,
+        patch.object(api_db, "rollback", wraps=api_db.rollback) as rollback_spy,
+    ):
+        response = api_client.post(URL, json=_body())
+
+    assert response.status_code == 200, response.text
+    assert observed == {
+        "same_session": True,
+        "in_transaction": True,
+        "still_in_transaction": True,
+    }
+    assert commit_spy.call_count == 1
+    assert rollback_spy.call_count == 0
+    jobs, runs = _committed_rows(api_engine)
+    assert len(jobs) == 1
+    assert len(runs) == 1
+    assert runs[0].job_id == jobs[0].id == response.json()["data"]["job_id"]
