@@ -1120,3 +1120,51 @@ def test_api_owns_outer_transaction_and_orchestration_does_not_control_it(
     assert len(jobs) == 1
     assert len(runs) == 1
     assert runs[0].job_id == jobs[0].id == response.json()["data"]["job_id"]
+
+
+# --- Day 9 / M4: analysis status endpoint wiring ---
+
+
+def test_get_analysis_run_status_returns_queued_initial_state(
+    api_client, api_db
+) -> None:
+    enqueue = api_client.post(URL, json=_body(commit_sha=UPPERCASE_SHA))
+    assert enqueue.status_code == 200, enqueue.text
+
+    jobs = _job_rows(api_db)
+    runs = _analysis_run_rows(api_db)
+    assert len(jobs) == 1
+    assert len(runs) == 1
+    job_id = jobs[0].id
+    assert job_id == enqueue.json()["data"]["job_id"] == runs[0].job_id
+
+    response = api_client.get(f"{URL}/{job_id}")
+
+    assert response.status_code == 200, response.text
+    envelope = response.json()
+    assert envelope["success"] is True
+    assert envelope["error"] is None
+    data = envelope["data"]
+    assert set(data) == {
+        "job_id",
+        "repository_id",
+        "commit_sha",
+        "job_status",
+        "analysis_status",
+        "attempts",
+        "max_attempts",
+        "created_at",
+        "started_at",
+        "completed_at",
+    }
+    assert data["job_id"] == job_id
+    assert data["repository_id"] == REPO_ID
+    assert data["commit_sha"] == COMMIT_SHA == COMMIT_SHA.lower()
+    assert data["job_status"] == "queued"
+    assert data["analysis_status"] == "queued"
+    assert data["attempts"] == 0
+    assert data["max_attempts"] == 3
+    assert data["created_at"] == runs[0].created_at.isoformat()
+    assert datetime.fromisoformat(data["created_at"]).tzinfo is None
+    assert data["started_at"] is None
+    assert data["completed_at"] is None

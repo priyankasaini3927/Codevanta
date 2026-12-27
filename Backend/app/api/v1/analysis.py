@@ -1,9 +1,10 @@
-"""Authenticated API endpoint for enqueueing ``analysis_run`` jobs.
+"""Authenticated API endpoints for ``analysis_run`` enqueue and status lookup.
 
-This module only validates the request contract, authorizes the target
-repository, checks the installation lifecycle, and orchestrates one durable
-queued job and its AnalysisRun row. It never executes analysis, retrieves
-repository files, calls GitHub, or invokes worker handlers.
+This module validates the enqueue request contract, authorizes the target
+repository, checks the installation lifecycle, orchestrates one durable queued
+job and its AnalysisRun row, and exposes the persisted status of one owned
+analysis run. It never executes analysis, retrieves repository files, calls
+GitHub, or invokes worker handlers.
 """
 
 from __future__ import annotations
@@ -19,12 +20,17 @@ from app.models.user import User
 from app.schemas.analysis import (
     AnalysisJobEnqueueResponse,
     AnalysisRunRequest,
+    AnalysisRunStatusResponse,
     canonical_json,
     to_analysis_job_enqueue_response,
 )
 from app.schemas.common import APIResponse
 from app.services.analysis_run_enqueue_service import (
     enqueue_analysis_run as enqueue_analysis_run_service,
+)
+from app.services.analysis_status_service import (
+    build_analysis_run_status_response,
+    get_accessible_analysis_run_and_job,
 )
 from app.services.repository_access_service import require_repository_access
 from app.services.repository_installation_service import (
@@ -101,4 +107,30 @@ def enqueue_analysis_run(
         db.rollback()
         raise
 
+    return APIResponse.ok(data=response)
+
+
+class _AnalysisStatusLookupMissPlaceholder(RuntimeError):
+    """Temporary internal placeholder for a missing or inaccessible status lookup.
+
+    M8 owns the final missing-record / indistinguishable not-found HTTP error
+    contract. This placeholder intentionally avoids inventing that behavior in
+    M4; the status endpoint does not duplicate authorization or mapping logic.
+    """
+
+
+@router.get("/runs/{job_id}", response_model=APIResponse[AnalysisRunStatusResponse])
+def get_analysis_run_status(
+    job_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> APIResponse[AnalysisRunStatusResponse]:
+    """Return the persisted status of one accessible ``analysis_run`` job."""
+
+    found = get_accessible_analysis_run_and_job(db, user=user, job_id=job_id)
+    if found is None:
+        # M8 replaces this internal placeholder with the final HTTP error.
+        raise _AnalysisStatusLookupMissPlaceholder(job_id)
+    analysis_run, job = found
+    response = build_analysis_run_status_response(analysis_run, job)
     return APIResponse.ok(data=response)
