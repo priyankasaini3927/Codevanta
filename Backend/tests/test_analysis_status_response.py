@@ -1,10 +1,10 @@
-"""Focused tests for Day 9 / M5 initial job-status response construction.
+"""Focused tests for Day 9 / M6 analysis-status response construction.
 
 Uses real (transient) SQLAlchemy ``AnalysisRun`` and ``Job`` model instances
-without any database fixture. Covers field sourcing, response type, the M5
-``analysis_status=None`` contract, and strict rejection of invalid persisted
-values. Analysis-status mapping (M6), timestamps (M7), endpoints (M4/M8/M9),
-and owner-scoped queries (M3) are out of scope here.
+without any database fixture. Covers field sourcing, response type, integration
+with the M2 job-status mapping, fail-closed rejection of unsupported job
+statuses, and strict validation of other persisted values. Timestamps (M7),
+endpoints (M4/M8/M9/M10), and owner-scoped queries (M3) are out of scope here.
 """
 
 from __future__ import annotations
@@ -28,13 +28,22 @@ from app.core.job_lifecycle import (
 )
 from app.models.analysis_run import AnalysisRun
 from app.models.job import Job
-from app.schemas.analysis import AnalysisRunStatusResponse
+from app.schemas.analysis import AnalysisRunStatus, AnalysisRunStatusResponse
 from app.services.analysis_status_service import build_analysis_run_status_response
 
 JOB_ID = "55555555-5555-4555-8555-555555555555"
 RUN_ID = "66666666-6666-4666-8666-666666666666"
 REPO_ID = "11111111-1111-4111-8111-111111111111"
 COMMIT_SHA = "a" * 40
+
+EXPECTED_MAPPING: tuple[tuple[str, AnalysisRunStatus], ...] = (
+    (JOB_STATUS_QUEUED, "queued"),
+    (JOB_STATUS_RUNNING, "queued"),
+    (JOB_STATUS_FAILED, "queued"),
+    (JOB_STATUS_SUCCEEDED, "succeeded"),
+    (JOB_STATUS_CANCELLED, "failed"),
+    (JOB_STATUS_EXHAUSTED, "failed"),
+)
 
 
 def _job(**overrides: Any) -> Job:
@@ -74,7 +83,7 @@ def _analysis_run(**overrides: Any) -> AnalysisRun:
     return AnalysisRun(**values)
 
 
-def test_builder_returns_response_with_exact_initial_field_values() -> None:
+def test_builder_returns_response_with_exact_field_values() -> None:
     response = build_analysis_run_status_response(_analysis_run(), _job())
 
     assert type(response) is AnalysisRunStatusResponse
@@ -83,7 +92,7 @@ def test_builder_returns_response_with_exact_initial_field_values() -> None:
         "repository_id": REPO_ID,
         "commit_sha": COMMIT_SHA,
         "job_status": JOB_STATUS_QUEUED,
-        "analysis_status": None,
+        "analysis_status": "queued",
         "attempts": 1,
         "max_attempts": 3,
     }
@@ -91,14 +100,7 @@ def test_builder_returns_response_with_exact_initial_field_values() -> None:
 
 @pytest.mark.parametrize(
     "job_status",
-    [
-        JOB_STATUS_QUEUED,
-        JOB_STATUS_RUNNING,
-        JOB_STATUS_FAILED,
-        JOB_STATUS_SUCCEEDED,
-        JOB_STATUS_CANCELLED,
-        JOB_STATUS_EXHAUSTED,
-    ],
+    [job_status for job_status, _ in EXPECTED_MAPPING],
 )
 def test_job_status_is_copied_from_associated_job(job_status: str) -> None:
     run_status = (
@@ -157,13 +159,51 @@ def test_attempts_and_max_attempts_copied_from_job(
     assert response.max_attempts == max_attempts
 
 
-def test_analysis_status_is_none_in_m5() -> None:
-    response = build_analysis_run_status_response(
-        _analysis_run(status=JOB_STATUS_SUCCEEDED),
-        _job(status=JOB_STATUS_SUCCEEDED),
+@pytest.mark.parametrize(
+    ("job_status", "expected_analysis_status"),
+    EXPECTED_MAPPING,
+)
+def test_analysis_status_is_mapped_from_associated_job_status(
+    job_status: str, expected_analysis_status: AnalysisRunStatus
+) -> None:
+    # Make AnalysisRun.status differ from the expected mapped value so the
+    # assertion proves analysis_status derives from Job.status, not run.status.
+    run_status = (
+        JOB_STATUS_SUCCEEDED
+        if expected_analysis_status != JOB_STATUS_SUCCEEDED
+        else JOB_STATUS_EXHAUSTED
     )
+    run = _analysis_run(status=run_status)
+    job = _job(status=job_status, attempts=2, max_attempts=5)
 
-    assert response.analysis_status is None
+    response = build_analysis_run_status_response(run, job)
+
+    assert type(response) is AnalysisRunStatusResponse
+    assert response.analysis_status == expected_analysis_status
+    assert response.analysis_status != run.status
+    assert response.job_status == job.status == job_status
+    assert response.model_dump() == {
+        "job_id": JOB_ID,
+        "repository_id": REPO_ID,
+        "commit_sha": COMMIT_SHA,
+        "job_status": job_status,
+        "analysis_status": expected_analysis_status,
+        "attempts": 2,
+        "max_attempts": 5,
+    }
+
+
+@pytest.mark.parametrize(
+    "unsupported_job_status",
+    ["completed", "pending", "QUEUED", ""],
+)
+def test_unsupported_job_status_fails_closed_with_value_error(
+    unsupported_job_status: str,
+) -> None:
+    with pytest.raises(ValueError, match="unsupported executable job status"):
+        build_analysis_run_status_response(
+            _analysis_run(), _job(status=unsupported_job_status)
+        )
 
 
 def test_builder_does_not_require_a_database_session() -> None:
@@ -175,15 +215,12 @@ def test_builder_does_not_require_a_database_session() -> None:
     response = build_analysis_run_status_response(run, job)
 
     assert isinstance(response, AnalysisRunStatusResponse)
+    assert response.analysis_status == "queued"
 
 
 @pytest.mark.parametrize(
     ("job_overrides", "run_overrides", "field"),
     [
-        pytest.param(
-            {"status": "completed"}, {}, "job_status", id="legacy_marker_job_status"
-        ),
-        pytest.param({"status": "pending"}, {}, "job_status", id="unknown_job_status"),
         pytest.param({"attempts": -1}, {}, "attempts", id="negative_attempts"),
         pytest.param({"max_attempts": 0}, {}, "max_attempts", id="zero_max_attempts"),
         pytest.param(

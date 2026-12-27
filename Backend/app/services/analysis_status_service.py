@@ -100,14 +100,14 @@ def build_analysis_run_status_response(
     analysis_run: AnalysisRun,
     job: Job,
 ) -> AnalysisRunStatusResponse:
-    """Build the initial analysis status response from its persisted records."""
+    """Build the analysis status response from its persisted records."""
 
     return AnalysisRunStatusResponse(
         job_id=job.id,
         repository_id=analysis_run.repository_id,
         commit_sha=analysis_run.commit_sha,
         job_status=job.status,
-        analysis_status=None,
+        analysis_status=map_job_status_to_analysis_run_status(job.status),
         attempts=job.attempts,
         max_attempts=job.max_attempts,
     )
