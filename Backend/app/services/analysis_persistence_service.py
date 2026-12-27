@@ -4,11 +4,16 @@ This service never creates a running row. A successful run and all of its
 findings are inserted in one transaction; a failed run is inserted alone in one
 transaction. No database write is retried here.
 
+Transaction ownership belongs to the caller. This service never begins, commits,
+rolls back, or closes the caller-owned Session. The caller must provide an
+active transaction before invoking persistence.
+
 When a ``job_id`` is supplied, ``AnalysisRun.job_id`` uniqueness provides
-job-level idempotency. On a uniqueness conflict, a fresh session read-verifies
-``job_id``, ``repository_id``, ``commit_sha``, and terminal status before
-treating the conflict as a successful replay; any missing or mismatched identity
-or status is a safe failure.
+job-level idempotency. On a uniqueness conflict, a SAVEPOINT isolates the
+conflicting insert, then a fresh-session read-only check verifies ``job_id``,
+``repository_id``, ``commit_sha``, and terminal status before treating the
+conflict as a successful replay; any missing, mismatched, or queued winner is a
+safe failure.
 """
 
 from __future__ import annotations
@@ -205,14 +210,16 @@ class AnalysisPersistenceService:
 
         Uses ``persist_completed_result`` semantics for ``complete`` and
         ``partial_static`` and ``persist_failed_result`` semantics for ``failed``.
-        On a ``job_id`` uniqueness conflict, a fresh session from
-        ``session_factory`` verifies all three identities and the expected
-        terminal status before returning the existing run identity; no duplicate
-        run or findings are inserted.
-        """
+        The caller owns the transaction and session lifecycle; this method never
+        begins, commits, rolls back, or closes ``self.db``.
 
-        if job_id is not None and self.session_factory is None:
-            raise AnalysisPersistenceError() from None
+        For a job with an existing AnalysisRun, terminal persistence locks the row
+        (``FOR UPDATE`` where supported), validates identity, updates a queued row
+        in place, and replays only an already-matching terminal row. When no
+        AnalysisRun exists for ``job_id``, the legacy terminal insert path is
+        preserved. Exact ``uq_analysis_runs_job_id`` conflicts are isolated with a
+        SAVEPOINT and then resolved by a read-only fresh-session replay check.
+        """
 
         if result.outcome == "failed":
             status = ANALYSIS_STATUS_FAILED
@@ -223,6 +230,9 @@ class AnalysisPersistenceService:
             with_findings = True
             error_message = None
         else:
+            raise AnalysisPersistenceError() from None
+
+        if not self.db.in_transaction():
             raise AnalysisPersistenceError() from None
 
         try:
@@ -237,7 +247,8 @@ class AnalysisPersistenceService:
             )
         except _AnalysisJobConflict:
             assert job_id is not None
-            self._close_failed_session()
+            # The conflicting insert was isolated by SAVEPOINT; the caller-owned
+            # outer transaction remains active. Replay is read-only.
             return self._replay_existing_run(job_id, result, expected_status=status)
         except AnalysisPersistenceError:
             raise
@@ -247,21 +258,6 @@ class AnalysisPersistenceService:
         if findings is not None:
             result.summary.persisted_finding_count = len(findings)
         return identity
-
-    def _close_failed_session(self) -> None:
-        """End any failed transaction and close the original session safely."""
-
-        failed = False
-        try:
-            self.db.rollback()
-        except Exception:  # noqa: BLE001 - never leak rollback internals
-            failed = True
-        try:
-            self.db.close()
-        except Exception:  # noqa: BLE001 - never leak close internals
-            failed = True
-        if failed:
-            raise AnalysisPersistenceError() from None
 
     def _write_terminal(
         self,
@@ -282,52 +278,57 @@ class AnalysisPersistenceService:
                 raise AnalysisPersistenceError(
                     message="Finding data failed validation."
                 ) from None
-        try:
-            run_id = str(uuid4())
-        except Exception:  # noqa: BLE001 - map any unexpected failure to a safe generic error
-            raise AnalysisPersistenceError() from None
         started = started_at or result.started_at
         completed = result.completed_at or _naive_utc()
+        if not self.db.in_transaction():
+            raise AnalysisPersistenceError() from None
         try:
-            with self.db.begin():
-                self.db.add(
-                    AnalysisRun(
-                        id=run_id,
+            if job_id is not None:
+                existing = self._load_existing_run_for_job(job_id, for_update=True)
+                if existing is not None and existing.status == "queued":
+                    identity = self._persist_existing_run(
+                        existing,
+                        result=result,
                         job_id=job_id,
-                        repository_id=result.repository_id,
-                        commit_sha=result.commit_sha,
                         status=status,
-                        trigger_type=trigger_type[:30],
                         started_at=started,
                         completed_at=completed,
+                        findings=findings,
                         error_message=error_message,
                     )
-                )
-                self.db.flush()
-                if findings is not None:
-                    for finding in findings:
-                        self.db.add(
-                            Finding(
-                                id=str(uuid4()),
-                                analysis_id=run_id,
-                                repository_id=result.repository_id,
-                                rule_id=finding.rule_id,
-                                fingerprint=finding.fingerprint,
-                                title=finding.title,
-                                description=redact_text(
-                                    finding.description, _MAX_DESCRIPTION_CHARS
-                                ),
-                                severity=finding.final_severity,
-                                category=finding.final_category,
-                                file_path=finding.file_path,
-                                line_number=finding.line_number,
-                                status=FINDING_STATUS_OPEN,
-                            )
-                        )
-        except IntegrityError as exc:
-            if job_id is not None and _is_job_id_unique_conflict(exc, self.db):
-                raise _AnalysisJobConflict() from None
-            raise AnalysisPersistenceError() from None
+                    return identity, findings
+                # Existing terminal row: preserve legacy insert->conflict->replay
+                # path so existing replay/session semantics remain unchanged.
+
+            run_id = str(uuid4())
+            run = AnalysisRun(
+                id=run_id,
+                job_id=job_id,
+                repository_id=result.repository_id,
+                commit_sha=result.commit_sha,
+                status=status,
+                trigger_type=trigger_type[:30],
+                started_at=started,
+                completed_at=completed,
+                error_message=error_message,
+            )
+            try:
+                with self.db.begin_nested():
+                    self.db.add(run)
+                    self.db.flush()
+                    self._add_findings(run_id, result, findings)
+                    if findings is not None:
+                        self.db.flush()
+            except IntegrityError as exc:
+                if job_id is not None and _is_job_id_unique_conflict(exc, self.db):
+                    # Savepoint rolled back the conflicting insert/findings; the
+                    # caller-owned outer transaction remains usable for replay.
+                    raise _AnalysisJobConflict() from None
+                raise AnalysisPersistenceError() from None
+        except _AnalysisJobConflict:
+            raise
+        except AnalysisPersistenceError:
+            raise
         except Exception:  # noqa: BLE001 - map any unexpected failure to a safe generic error
             raise AnalysisPersistenceError() from None
 
@@ -342,6 +343,114 @@ class AnalysisPersistenceService:
             findings,
         )
 
+    def _load_existing_run_for_job(
+        self,
+        job_id: str,
+        *,
+        for_update: bool,
+    ) -> AnalysisRun | None:
+        statement = (
+            select(AnalysisRun)
+            .where(AnalysisRun.job_id == job_id)
+            .execution_options(populate_existing=True)
+        )
+        if for_update and self._supports_for_update(self.db):
+            statement = statement.with_for_update()
+        return self.db.scalar(statement)
+
+    def _persist_existing_run(
+        self,
+        existing: AnalysisRun,
+        *,
+        result: RepositoryAnalysisResult,
+        job_id: str,
+        status: str,
+        started_at: datetime,
+        completed_at: datetime,
+        findings: list[ValidatedFinding] | None,
+        error_message: str | None,
+    ) -> PersistedAnalysisRun:
+        self._validate_existing_run_identity(
+            existing, job_id=job_id, result=result
+        )
+        if existing.status == status:
+            # Matching terminal replay: preserve row and never duplicate findings.
+            return self._identity(existing)
+
+        if existing.status != "queued":
+            # Terminal identity/status mismatch or unknown status: fail safely.
+            raise AnalysisPersistenceError() from None
+
+        try:
+            existing.status = status
+            existing.started_at = started_at
+            existing.completed_at = completed_at
+            existing.error_message = error_message
+            self.db.flush()
+            self._add_findings(existing.id, result, findings)
+            self.db.flush()
+        except IntegrityError:
+            # Caller owns rollback of the failed transaction.
+            raise AnalysisPersistenceError() from None
+        return self._identity(existing)
+
+    def _add_findings(
+        self,
+        run_id: str,
+        result: RepositoryAnalysisResult,
+        findings: list[ValidatedFinding] | None,
+    ) -> None:
+        if findings is None:
+            return
+        for finding in findings:
+            self.db.add(
+                Finding(
+                    id=str(uuid4()),
+                    analysis_id=run_id,
+                    repository_id=result.repository_id,
+                    rule_id=finding.rule_id,
+                    fingerprint=finding.fingerprint,
+                    title=finding.title,
+                    description=redact_text(finding.description, _MAX_DESCRIPTION_CHARS),
+                    severity=finding.final_severity,
+                    category=finding.final_category,
+                    file_path=finding.file_path,
+                    line_number=finding.line_number,
+                    status=FINDING_STATUS_OPEN,
+                )
+            )
+
+    @staticmethod
+    def _validate_existing_run_identity(
+        existing: AnalysisRun,
+        *,
+        job_id: str,
+        result: RepositoryAnalysisResult,
+    ) -> None:
+        if (
+            existing.job_id != job_id
+            or existing.repository_id != result.repository_id
+            or existing.commit_sha != result.commit_sha
+        ):
+            raise AnalysisPersistenceError() from None
+
+    @staticmethod
+    def _identity(existing: AnalysisRun) -> PersistedAnalysisRun:
+        return PersistedAnalysisRun(
+            id=existing.id,
+            job_id=existing.job_id,
+            repository_id=existing.repository_id,
+            commit_sha=existing.commit_sha,
+            status=existing.status,
+        )
+
+    @staticmethod
+    def _supports_for_update(session: Session) -> bool:
+        try:
+            return session.get_bind().dialect.name not in {"sqlite"}
+        except Exception:  # noqa: BLE001 - fail closed to plain select
+            return False
+
     def _replay_existing_run(
         self,
         job_id: str,
@@ -349,37 +458,43 @@ class AnalysisPersistenceService:
         *,
         expected_status: str,
     ) -> PersistedAnalysisRun:
-        """Verify all identities and terminal status before returning a replay."""
+        """Read-only replay check after an exact job_id uniqueness conflict.
+
+        The winner row is read in a fresh session with ``FOR UPDATE`` where
+        supported so MySQL REPEATABLE READ cannot return a stale snapshot.
+        This method never mutates AnalysisRun rows, never inserts findings, and
+        never transitions queued rows. A queued winner or mismatch is a safe error.
+        """
 
         if self.session_factory is None:
             raise AnalysisPersistenceError() from None
         try:
-            with self.session_factory() as fresh:
-                with fresh.begin():
-                    existing = fresh.scalars(
-                        select(AnalysisRun).where(AnalysisRun.job_id == job_id)
-                    ).one_or_none()
+            with self.session_factory() as fresh, fresh.begin():
+                statement = (
+                    select(AnalysisRun)
+                    .where(AnalysisRun.job_id == job_id)
+                    .execution_options(populate_existing=True)
+                )
+                if self._supports_for_update(fresh):
+                    statement = statement.with_for_update()
+                existing = fresh.scalar(statement)
                 if existing is None:
                     raise AnalysisPersistenceError() from None
-                identity = PersistedAnalysisRun(
-                    id=existing.id,
-                    job_id=existing.job_id,
-                    repository_id=existing.repository_id,
-                    commit_sha=existing.commit_sha,
-                    status=existing.status,
-                )
+                if (
+                    existing.job_id != job_id
+                    or existing.repository_id != result.repository_id
+                    or existing.commit_sha != result.commit_sha
+                ):
+                    raise AnalysisPersistenceError() from None
+                if existing.status == expected_status:
+                    return self._identity(existing)
+                # Queued winner or terminal-status mismatch: fail safely.
+                # No transition/findings are written in this fresh session.
+                raise AnalysisPersistenceError() from None
         except AnalysisPersistenceError:
             raise
         except Exception:  # noqa: BLE001 - map any unexpected failure to a safe generic error
             raise AnalysisPersistenceError() from None
-        if (
-            identity.job_id != job_id
-            or identity.repository_id != result.repository_id
-            or identity.commit_sha != result.commit_sha
-            or identity.status != expected_status
-        ):
-            raise AnalysisPersistenceError() from None
-        return identity
 
     @staticmethod
     def _prepared_findings(result: RepositoryAnalysisResult) -> list[ValidatedFinding]:

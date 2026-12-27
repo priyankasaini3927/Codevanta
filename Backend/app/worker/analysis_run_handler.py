@@ -303,11 +303,14 @@ def persist_analysis_run_result(
     """Persist one M7/M8-validated terminal result with same-job idempotency.
 
     Reuses M8 consistency validation before opening a short-lived persistence
-    session. Expensive analysis never runs inside this transaction. A replay of
-    the same ``job_id`` with matching repository and commit identities returns
-    the existing persisted run identity without inserting another run or
-    findings. Any persistence or identity-integrity failure raises a safe
-    terminal ``analysis_persistence_failed`` error with no internal details.
+    session. The caller owns the transaction: this function opens the session
+    and begins/commits the transaction; the persistence service performs only
+    ORM work and never commits, rolls back, or closes the session. Expensive
+    analysis never runs inside this transaction. A replay of the same ``job_id``
+    with matching repository and commit identities returns the existing persisted
+    run identity without inserting another run or findings. Any persistence or
+    identity-integrity failure raises a safe terminal
+    ``analysis_persistence_failed`` error with no internal details.
     """
 
     validated = validate_analysis_run_result_consistency(payload=payload, result=result)
@@ -319,7 +322,7 @@ def persist_analysis_run_result(
     ):
         raise analysis_persistence_error() from None
     try:
-        with session_factory() as session:
+        with session_factory() as session, session.begin():
             return AnalysisPersistenceService(
                 session, session_factory=session_factory
             ).persist_terminal_result(validated, job_id=job_id)

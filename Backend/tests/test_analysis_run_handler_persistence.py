@@ -664,7 +664,7 @@ def test_legacy_null_job_id_rows_remain_supported(
         job_id=None,
     )
 
-    with session_factory() as session:
+    with session_factory() as session, session.begin():
         AnalysisPersistenceService(session).persist_terminal_result(
             _result(outcome="failed"), job_id=None
         )
@@ -1008,7 +1008,7 @@ def test_mysql_classifier_is_strict_about_errno_and_named_key(
     assert _is_job_id_unique_conflict(wrapped, db) is expected
 
 
-def test_actual_job_id_conflict_closes_failed_session_before_recovery(
+def test_actual_job_id_conflict_uses_savepoint_and_preserves_caller_session(
     session_factory: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1044,13 +1044,13 @@ def test_actual_job_id_conflict_closes_failed_session_before_recovery(
     assert identity.job_id == JOB_ID
     assert identity.repository_id == REPO_ID
     assert identity.commit_sha == COMMIT_SHA
-    # The extra "close" is the caller's context manager safely closing the
-    # already-closed failed session a second time.
-    assert events == ["open", "close", "open", "close"]
+    # Only the caller/context-manager close of the original session occurs.
+    # The conflicting insert is isolated by SAVEPOINT; service must not close/rollback it.
+    assert events == ["open", "open", "close"]
     assert len(created) == 2
-    failed_session, fresh_session = created
-    assert failed_session is not fresh_session
-    assert not failed_session.in_transaction()
+    caller_session, fresh_session = created
+    assert caller_session is not fresh_session
+    assert not caller_session.in_transaction()
     assert not fresh_session.in_transaction()
 
 
@@ -1078,7 +1078,6 @@ def test_duplicate_analysis_run_id_does_not_trigger_replay(
 
     _assert_safe_failure(exc_info)
     assert len(created) == 1
-    assert not created[0].in_transaction()
     with session_factory() as session:
         assert len(list(session.scalars(select(AnalysisRun)).all())) == 1
         assert list(session.scalars(select(Finding)).all()) == []
@@ -1209,41 +1208,32 @@ def test_unrecognized_integrity_error_never_triggers_replay(
     assert len(created) == 1
 
 
-def test_close_failure_during_recovery_preserves_safe_error(
+def test_replay_check_failure_preserves_safe_error_without_mutating_caller_session(
     session_factory: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _forbid_non_persistence_work(monkeypatch)
     _insert_run(session_factory)
     monkeypatch.setattr(analysis_persistence_service, "uuid4", lambda: EXISTING_RUN_ID)
-    created: list[Session] = []
 
-    def _tracking_factory() -> Session:
-        session = session_factory()
-        created.append(session)
-        return session
+    def _boom_replay(self, job_id, result, *, expected_status):  # type: ignore[no-untyped-def]
+        raise RuntimeError(f"replay leaked {SECRET_DETAIL}")
 
-    original_close = Session.close
-
-    def _failing_close(self: Session) -> None:
-        if self is created[0]:
-            raise RuntimeError(f"close failed with {SECRET_DETAIL}")
-        return original_close(self)
-
-    monkeypatch.setattr(Session, "close", _failing_close)
+    monkeypatch.setattr(AnalysisPersistenceService, "_replay_existing_run", _boom_replay)
 
     with pytest.raises(TerminalJobError) as exc_info:
         analysis_run_handler.persist_analysis_run_result(
-            session_factory=_tracking_factory,
+            session_factory=session_factory,
             payload=_payload(),
             result=_result(),
             job_id=JOB_ID,
         )
 
     _assert_safe_failure(exc_info)
-    assert len(created) == 1
     with session_factory() as session:
-        assert len(list(session.scalars(select(AnalysisRun)).all())) == 1
+        runs = list(session.scalars(select(AnalysisRun)).all())
+        assert len(runs) == 1
+        assert runs[0].id == EXISTING_RUN_ID
         assert list(session.scalars(select(Finding)).all()) == []
 
 

@@ -130,8 +130,8 @@ def test_successful_run_and_findings_are_persisted_atomically(
     result = make_result(findings=[make_finding("a" * 64)])
 
     with session_factory() as session:
-        persisted = AnalysisPersistenceService(session).persist_completed_result(result)
-
+        with session.begin():
+            persisted = AnalysisPersistenceService(session).persist_completed_result(result)
         runs = list(session.scalars(select(AnalysisRun)).all())
         findings = list(session.scalars(select(Finding)).all())
 
@@ -158,8 +158,8 @@ def test_failed_run_has_no_findings_and_uses_safe_error(
     )
 
     with session_factory() as session:
-        AnalysisPersistenceService(session).persist_failed_result(result)
-
+        with session.begin():
+            AnalysisPersistenceService(session).persist_failed_result(result)
         runs = list(session.scalars(select(AnalysisRun)).all())
         findings = list(session.scalars(select(Finding)).all())
 
@@ -188,7 +188,7 @@ def test_database_failure_rolls_back_run_and_findings(
         ]
     )
 
-    with session_factory() as session, pytest.raises(AnalysisPersistenceError):
+    with session_factory() as session, pytest.raises(AnalysisPersistenceError), session.begin():
         AnalysisPersistenceService(session).persist_completed_result(result)
 
     with session_factory() as check:
@@ -204,7 +204,7 @@ def test_overlong_finding_is_rejected_before_transaction(
     result = make_result(findings=[finding])
 
     with session_factory() as session:
-        with pytest.raises(AnalysisPersistenceError):
+        with pytest.raises(AnalysisPersistenceError), session.begin():
             AnalysisPersistenceService(session).persist_completed_result(result)
         assert list(session.scalars(select(AnalysisRun)).all()) == []
 
@@ -217,7 +217,8 @@ def test_secret_shaped_analyzer_description_is_redacted_before_persistence(
     result = make_result(findings=[finding])
 
     with session_factory() as session:
-        AnalysisPersistenceService(session).persist_completed_result(result)
+        with session.begin():
+            AnalysisPersistenceService(session).persist_completed_result(result)
         stored = session.scalars(select(Finding)).one()
 
     assert "correct horse battery staple" not in stored.description
@@ -248,7 +249,8 @@ def test_persisted_finding_descriptions_never_retain_credentials(
     result = make_result(findings=[finding])
 
     with session_factory() as session:
-        AnalysisPersistenceService(session).persist_completed_result(result)
+        with session.begin():
+            AnalysisPersistenceService(session).persist_completed_result(result)
         stored = session.scalars(select(Finding)).one()
 
     assert secret not in stored.description
@@ -287,7 +289,8 @@ def test_persisted_multiline_parenthesized_descriptions_never_retain_fragments(
     result = make_result(findings=[finding])
 
     with session_factory() as session:
-        AnalysisPersistenceService(session).persist_completed_result(result)
+        with session.begin():
+            AnalysisPersistenceService(session).persist_completed_result(result)
         stored = session.scalars(select(Finding)).one()
 
     assert "<redacted>" in stored.description
@@ -305,7 +308,7 @@ def test_overlong_secret_description_is_rejected_before_persistence(
     result = make_result(findings=[finding])
 
     with session_factory() as session:
-        with pytest.raises(AnalysisPersistenceError):
+        with pytest.raises(AnalysisPersistenceError), session.begin():
             AnalysisPersistenceService(session).persist_completed_result(result)
         assert list(session.scalars(select(Finding)).all()) == []
         assert list(session.scalars(select(AnalysisRun)).all()) == []
@@ -326,7 +329,7 @@ def test_overlong_boundary_crossing_description_is_rejected_before_persistence(
     result = make_result(findings=[finding])
 
     with session_factory() as session:
-        with pytest.raises(AnalysisPersistenceError) as exc_info:
+        with pytest.raises(AnalysisPersistenceError) as exc_info, session.begin():
             AnalysisPersistenceService(session).persist_completed_result(result)
         assert tail not in str(exc_info.value)
         assert list(session.scalars(select(Finding)).all()) == []
@@ -396,7 +399,7 @@ def test_unexpected_transaction_failure_is_normalized_and_rolls_back(
             static_service=StaticOnlyService(StaticAnalysisResult(True, True, [], [])),
         )
 
-        with pytest.raises(AnalysisExecutionError) as exc_info:
+        with pytest.raises(AnalysisExecutionError) as exc_info, session.begin():
             service.analyze(_valid_snapshot())
 
     error = exc_info.value
@@ -426,7 +429,7 @@ def test_unexpected_identifier_failure_is_normalized_without_partial_rows(
             static_service=StaticOnlyService(StaticAnalysisResult(True, True, [], [])),
         )
 
-        with pytest.raises(AnalysisExecutionError) as exc_info:
+        with pytest.raises(AnalysisExecutionError) as exc_info, session.begin():
             service.analyze(_valid_snapshot())
 
     error = exc_info.value
@@ -474,6 +477,198 @@ def test_unexpected_persistence_failure_preserves_both_failure_codes() -> None:
     assert "supersecret" not in str(error)
     assert persistence.calls == 1
 
+
+def test_caller_owned_transaction_is_active_and_not_committed_by_service(
+    session_factory: sessionmaker[Session],
+) -> None:
+    result = make_result(findings=[make_finding("1" * 64)])
+    commits: list[str] = []
+    engine = session_factory.kw["bind"]
+    from sqlalchemy import event
+
+    def _count_commit(conn):  # type: ignore[no-untyped-def]
+        commits.append("commit")
+
+    event.listen(engine, "commit", _count_commit)
+    try:
+        with session_factory() as session:
+            session.begin()
+            assert session.in_transaction()
+            persisted = AnalysisPersistenceService(session).persist_completed_result(result)
+            # Service must not commit the caller-owned transaction.
+            assert session.in_transaction()
+            assert persisted == 1
+            assert commits == []
+            session.rollback()
+            assert not session.in_transaction()
+    finally:
+        event.remove(engine, "commit", _count_commit)
+
+    assert commits == []
+
+
+def test_caller_rollback_discards_run_and_findings_together() -> None:
+    # Use SQLite's explicit-BEGIN setup so SAVEPOINT/RELEASE inside the service
+    # stays nested in the caller-owned transaction instead of ending it.
+    from sqlalchemy import event
+
+    result = make_result(findings=[make_finding("4" * 64)])
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+
+    @event.listens_for(engine, "connect")
+    def _do_connect(dbapi_connection, connection_record):  # type: ignore[no-untyped-def]
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine, "begin")
+    def _do_begin(conn):  # type: ignore[no-untyped-def]
+        conn.exec_driver_sql("BEGIN")
+
+    Base.metadata.create_all(
+        engine,
+        tables=[AnalysisRun.__table__, Finding.__table__],
+    )
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    commits: list[str] = []
+    event.listen(engine, "commit", lambda conn: commits.append("commit"))
+    try:
+        with factory() as session:
+            session.begin()
+            assert session.in_transaction()
+            assert AnalysisPersistenceService(session).persist_completed_result(result) == 1
+            assert session.in_transaction()
+            assert commits == []
+            # Both writes exist inside the caller-owned uncommitted transaction.
+            assert len(list(session.scalars(select(AnalysisRun)).all())) == 1
+            assert len(list(session.scalars(select(Finding)).all())) == 1
+            session.rollback()
+            assert not session.in_transaction()
+
+        # A separate session verifies neither AnalysisRun nor Finding survived.
+        with factory() as check:
+            assert list(check.scalars(select(AnalysisRun)).all()) == []
+            assert list(check.scalars(select(Finding)).all()) == []
+    finally:
+        engine.dispose()
+
+    assert commits == []
+
+
+def test_caller_commit_persists_run_and_findings_together(
+    session_factory: sessionmaker[Session],
+) -> None:
+    result = make_result(findings=[make_finding("2" * 64), make_finding("3" * 64, "B105")])
+
+    with session_factory() as session:
+        with session.begin():
+            persisted = AnalysisPersistenceService(session).persist_completed_result(result)
+            assert session.in_transaction()
+        assert not session.in_transaction()  # caller-owned commit via begin() context
+
+    with session_factory() as check:
+        runs = list(check.scalars(select(AnalysisRun)).all())
+        findings = list(check.scalars(select(Finding)).all())
+    assert persisted == 2
+    assert len(runs) == 1
+    assert len(findings) == 2
+
+
+def test_conflict_recovery_does_not_rollback_or_close_caller_session(
+    session_factory: sessionmaker[Session],
+) -> None:
+    job_id = "11111111-1111-4111-8111-111111111111"
+    result = make_result(findings=[make_finding("5" * 64)])
+
+    # Existing terminal winner row (same identity) in a separate committed tx.
+    with session_factory() as winner, winner.begin():
+        winner.add(
+            AnalysisRun(
+                id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                job_id=job_id,
+                repository_id=REPOSITORY_ID,
+                commit_sha=COMMIT_SHA,
+                status=ANALYSIS_STATUS_SUCCEEDED,
+                trigger_type="manual",
+                started_at=datetime.now(UTC).replace(tzinfo=None),
+                completed_at=datetime.now(UTC).replace(tzinfo=None),
+                error_message=None,
+            )
+        )
+
+    with session_factory() as session:
+        with session.begin():
+            identity = AnalysisPersistenceService(
+                session, session_factory=session_factory
+            ).persist_terminal_result(result, job_id=job_id)
+            # Replay returned; caller-owned tx must still be active/usable.
+            assert session.in_transaction()
+            assert identity.job_id == job_id
+            assert identity.status == ANALYSIS_STATUS_SUCCEEDED
+            # Prove caller session is still usable after conflict recovery.
+            session.execute(select(1)).scalar_one()
+        # caller commit succeeds
+        assert not session.in_transaction()
+
+    with session_factory() as check:
+        runs = list(check.scalars(select(AnalysisRun)).all())
+        findings = list(check.scalars(select(Finding)).all())
+    assert len(runs) == 1
+    assert runs[0].id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    assert findings == []
+
+
+def test_conflict_recovery_queued_winner_fails_safely_without_closing_caller_session(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_id = "22222222-2222-4222-8222-222222222222"
+    result = make_result(findings=[make_finding("6" * 64)])
+
+    # Existing queued winner row (same identity). Force the pre-insert lookup to
+    # miss so the insert hits uq_analysis_runs_job_id and recovery takes the
+    # fresh-session read-only replay path (must fail safely and not transition).
+    with session_factory() as winner, winner.begin():
+        winner.add(
+            AnalysisRun(
+                id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                job_id=job_id,
+                repository_id=REPOSITORY_ID,
+                commit_sha=COMMIT_SHA,
+                status="queued",
+                trigger_type="manual",
+                started_at=None,
+                completed_at=None,
+                error_message=None,
+            )
+        )
+
+    real_load = AnalysisPersistenceService._load_existing_run_for_job
+
+    def _miss_once(self, jid, *, for_update):  # type: ignore[no-untyped-def]
+        if jid == job_id:
+            monkeypatch.setattr(AnalysisPersistenceService, "_load_existing_run_for_job", real_load)
+            return None
+        return real_load(self, jid, for_update=for_update)
+
+    monkeypatch.setattr(AnalysisPersistenceService, "_load_existing_run_for_job", _miss_once)
+
+    with session_factory() as session:
+        session.begin()
+        with pytest.raises(AnalysisPersistenceError):
+            AnalysisPersistenceService(
+                session, session_factory=session_factory
+            ).persist_terminal_result(result, job_id=job_id)
+        # Savepoint isolated the conflict; caller-owned tx remains active.
+        assert session.in_transaction()
+        session.execute(select(1)).scalar_one()
+        session.rollback()
+
+    with session_factory() as check:
+        runs = list(check.scalars(select(AnalysisRun)).all())
+        findings = list(check.scalars(select(Finding)).all())
+    assert len(runs) == 1
+    assert runs[0].status == "queued"
+    assert runs[0].completed_at is None
+    assert findings == []
 
 def _valid_snapshot():
     import textwrap
