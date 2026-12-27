@@ -29,13 +29,19 @@ from app.models.user import User
 from app.models.user_installation_access import UserInstallationAccess
 from app.models.user_session import UserSession
 from app.schemas.analysis import canonical_json
+from app.schemas.job import AnalysisRunPayload
 from app.services.auth_service import AuthService
 from app.services.code_analysis_service import CodeAnalysisService
 from app.services.job_enqueue_service import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     enqueue_executable_job,
 )
-from app.worker.analysis_run_handler import AnalysisRunHandler
+from app.worker.analysis_run_handler import (
+    AnalysisRunHandler,
+    validate_analysis_run_payload,
+)
+from app.worker.bootstrap import build_worker_registry
+from app.worker.discovery import discover_executable_jobs
 from app.worker.repo_snapshot_sync_handler import RepoSnapshotSyncHandler
 
 USER_ID = "11111111-1111-4111-8111-111111111111"
@@ -784,6 +790,74 @@ def test_different_identities_enqueue_independently(
                 }.items()
             )
         ),
+    }
+
+
+# --- M11: API-to-worker enqueue integration boundary ---
+
+
+def test_enqueued_job_is_discoverable_and_compatible_with_worker_contract(
+    api_client, api_db, api_engine, monkeypatch
+) -> None:
+    def _forbid(*args, **kwargs):
+        pytest.fail("API must not execute analysis or call GitHub during enqueue")
+
+    monkeypatch.setattr(httpx.Client, "send", _forbid)
+    monkeypatch.setattr(httpx.AsyncClient, "send", _forbid)
+    monkeypatch.setattr(CodeAnalysisService, "analyze", _forbid)
+    monkeypatch.setattr(AnalysisRunHandler, "run", _forbid)
+    monkeypatch.setattr(RepoSnapshotSyncHandler, "run", _forbid)
+
+    response = api_client.post(URL, json=_body(commit_sha=UPPERCASE_SHA))
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+
+    # Read from an independent session to prove the endpoint transaction committed.
+    with sessionmaker(bind=api_engine, expire_on_commit=False)() as fresh:
+        jobs = list(fresh.scalars(select(Job)).all())
+        assert len(jobs) == 1
+        job = jobs[0]
+
+        assert data["job_id"] == job.id
+        assert job.job_kind == "executable"
+        assert job.job_type == "analysis_run"
+        assert job.status == "queued"
+        assert job.attempts == 0
+        assert job.payload == {
+            "repository_id": REPO_ID,
+            "user_id": USER_ID,
+            "commit_sha": COMMIT_SHA,
+        }
+
+        discovered = discover_executable_jobs(
+            fresh, now=job.available_at, job_type="analysis_run"
+        )
+        assert [item.id for item in discovered] == [job.id]
+        assert discovered[0].job_type == "analysis_run"
+
+        validated_payload = validate_analysis_run_payload(job.payload)
+        assert isinstance(validated_payload, AnalysisRunPayload)
+        assert validated_payload.repository_id == REPO_ID
+        assert validated_payload.user_id == USER_ID
+        assert validated_payload.commit_sha == COMMIT_SHA
+
+    handler = build_worker_registry().get_handler("analysis_run")
+    assert isinstance(handler, AnalysisRunHandler)
+    assert handler.job_type == "analysis_run"
+    # The persisted response remains the job contract only (no analysis result).
+    assert set(data) == {
+        "job_id",
+        "job_kind",
+        "job_type",
+        "repository_id",
+        "commit_sha",
+        "status",
+        "attempts",
+        "max_attempts",
+        "available_at",
+        "created_at",
+        "updated_at",
     }
 
 
