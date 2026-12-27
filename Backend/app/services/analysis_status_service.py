@@ -25,7 +25,7 @@ from app.models.job import Job
 from app.models.repository import Repository
 from app.models.user import User
 from app.models.user_installation_access import UserInstallationAccess
-from app.schemas.analysis import AnalysisRunStatus
+from app.schemas.analysis import AnalysisRunStatus, AnalysisRunStatusResponse
 
 ANALYSIS_RUN_STATUS_QUEUED: AnalysisRunStatus = "queued"
 ANALYSIS_RUN_STATUS_SUCCEEDED: AnalysisRunStatus = "succeeded"
@@ -94,3 +94,20 @@ def get_accessible_analysis_run_and_job(
         return None
     analysis_run, job = row
     return analysis_run, job
+
+
+def build_analysis_run_status_response(
+    analysis_run: AnalysisRun,
+    job: Job,
+) -> AnalysisRunStatusResponse:
+    """Build the initial analysis status response from its persisted records."""
+
+    return AnalysisRunStatusResponse(
+        job_id=job.id,
+        repository_id=analysis_run.repository_id,
+        commit_sha=analysis_run.commit_sha,
+        job_status=job.status,
+        analysis_status=None,
+        attempts=job.attempts,
+        max_attempts=job.max_attempts,
+    )
