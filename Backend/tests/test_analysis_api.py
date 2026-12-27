@@ -1378,3 +1378,250 @@ def test_get_analysis_run_status_accepts_valid_session_cookie_without_csrf(
     assert envelope["success"] is True
     assert envelope["error"] is None
     assert envelope["data"]["job_id"] == job_id
+
+
+# --- Day 9 / M10: API lifecycle integration ---
+
+
+def test_get_analysis_run_status_reflects_running_retryable_failed_and_requeued_states(
+    api_client, api_db, api_engine
+) -> None:
+    started_at = datetime(2026, 1, 1, 10, 1, 0)
+    enqueued = api_client.post(URL, json=_body())
+    assert enqueued.status_code == 200, enqueued.text
+    job_id = enqueued.json()["data"]["job_id"]
+    jobs = _job_rows(api_db)
+    runs = _analysis_run_rows(api_db)
+    assert len(jobs) == 1
+    assert len(runs) == 1
+    job, run = jobs[0], runs[0]
+    assert job.id == run.job_id == job_id
+
+    expected_fields = {
+        "job_id",
+        "repository_id",
+        "commit_sha",
+        "job_status",
+        "analysis_status",
+        "attempts",
+        "max_attempts",
+        "created_at",
+        "started_at",
+        "completed_at",
+    }
+
+    # Claimed/running: the public analysis status remains queued while work runs.
+    job.status = "running"
+    job.attempts = 1
+    job.started_at = started_at
+    run.status = "queued"
+    run.started_at = started_at
+    run.completed_at = None
+    api_db.commit()
+
+    committed_jobs, committed_runs = _committed_rows(api_engine)
+    assert committed_jobs[0].status == "running"
+    assert committed_jobs[0].attempts == 1
+    assert committed_runs[0].status == "queued"
+    assert committed_runs[0].started_at == started_at
+
+    running = api_client.get(f"{URL}/{job_id}")
+    assert running.status_code == 200, running.text
+    envelope = running.json()
+    assert envelope["success"] is True
+    assert envelope["error"] is None
+    data = envelope["data"]
+    assert set(data) == expected_fields
+    assert data == {
+        "job_id": job_id,
+        "repository_id": REPO_ID,
+        "commit_sha": COMMIT_SHA,
+        "job_status": "running",
+        "analysis_status": "queued",
+        "attempts": 1,
+        "max_attempts": 3,
+        "created_at": run.created_at.isoformat(),
+        "started_at": started_at.isoformat(),
+        "completed_at": None,
+    }
+
+    # Retryable failure (attempts < max_attempts) must not surface as terminal.
+    job.status = "failed"
+    job.attempts = 1
+    run.status = "queued"
+    run.started_at = started_at
+    run.completed_at = None
+    api_db.commit()
+
+    failed = api_client.get(f"{URL}/{job_id}")
+    assert failed.status_code == 200, failed.text
+    data = failed.json()["data"]
+    assert set(data) == expected_fields
+    assert data["job_status"] == "failed"
+    assert data["analysis_status"] == "queued"
+    assert data["attempts"] == 1
+    assert data["max_attempts"] == 3
+    assert data["started_at"] == started_at.isoformat()
+    assert data["completed_at"] is None
+    assert data["created_at"] == run.created_at.isoformat()
+
+    # Conditional retry back to queued with an incremented attempt counter.
+    job.status = "queued"
+    job.attempts = 2
+    run.status = "queued"
+    run.started_at = started_at
+    run.completed_at = None
+    api_db.commit()
+
+    committed_jobs, committed_runs = _committed_rows(api_engine)
+    assert committed_jobs[0].status == "queued"
+    assert committed_jobs[0].attempts == 2
+    assert committed_runs[0].status == "queued"
+
+    requeued = api_client.get(f"{URL}/{job_id}")
+    assert requeued.status_code == 200, requeued.text
+    data = requeued.json()["data"]
+    assert set(data) == expected_fields
+    assert data["job_status"] == "queued"
+    assert data["analysis_status"] == "queued"
+    assert data["attempts"] == 2
+    assert data["max_attempts"] == 3
+    assert data["created_at"] == run.created_at.isoformat()
+    assert data["started_at"] == started_at.isoformat()
+    assert data["completed_at"] is None
+
+
+@pytest.mark.parametrize(
+    ("job_status", "expected_analysis_status", "attempts"),
+    [
+        ("succeeded", "succeeded", 1),
+        ("cancelled", "failed", 1),
+        ("exhausted", "failed", 3),
+    ],
+)
+def test_get_analysis_run_status_reflects_persisted_terminal_states(
+    api_client, api_db, api_engine, job_status, expected_analysis_status, attempts
+) -> None:
+    started_at = datetime(2026, 2, 1, 9, 0, 0)
+    completed_at = datetime(2026, 2, 1, 9, 5, 0)
+
+    enqueued = api_client.post(URL, json=_body())
+    assert enqueued.status_code == 200, enqueued.text
+    job_id = enqueued.json()["data"]["job_id"]
+    jobs = _job_rows(api_db)
+    runs = _analysis_run_rows(api_db)
+    assert len(jobs) == 1
+    assert len(runs) == 1
+    job, run = jobs[0], runs[0]
+    assert job.id == run.job_id == job_id
+
+    job.status = job_status
+    job.attempts = attempts
+    job.started_at = started_at
+    job.completed_at = completed_at
+    run.status = expected_analysis_status
+    run.started_at = started_at
+    run.completed_at = completed_at
+    api_db.commit()
+
+    committed_jobs, committed_runs = _committed_rows(api_engine)
+    assert len(committed_jobs) == 1
+    assert len(committed_runs) == 1
+    assert committed_jobs[0].status == job_status
+    assert committed_jobs[0].attempts == attempts
+    assert committed_runs[0].status == expected_analysis_status
+    assert committed_runs[0].started_at == started_at
+    assert committed_runs[0].completed_at == completed_at
+
+    response = api_client.get(f"{URL}/{job_id}")
+
+    assert response.status_code == 200, response.text
+    envelope = response.json()
+    assert envelope["success"] is True
+    assert envelope["error"] is None
+    data = envelope["data"]
+    assert set(data) == {
+        "job_id",
+        "repository_id",
+        "commit_sha",
+        "job_status",
+        "analysis_status",
+        "attempts",
+        "max_attempts",
+        "created_at",
+        "started_at",
+        "completed_at",
+    }
+    assert data == {
+        "job_id": job_id,
+        "repository_id": REPO_ID,
+        "commit_sha": COMMIT_SHA,
+        "job_status": job_status,
+        "analysis_status": expected_analysis_status,
+        "attempts": attempts,
+        "max_attempts": 3,
+        "created_at": run.created_at.isoformat(),
+        "started_at": started_at.isoformat(),
+        "completed_at": completed_at.isoformat(),
+    }
+
+
+def test_get_analysis_run_status_timestamps_follow_analysis_run_not_job_columns(
+    api_client, api_db, api_engine
+) -> None:
+    run_created_at = datetime(2025, 3, 1, 8, 0, 0)
+    run_started_at = datetime(2025, 3, 1, 8, 1, 0)
+    run_completed_at = datetime(2025, 3, 1, 8, 2, 0)
+    job_created_at = datetime(2025, 4, 1, 12, 0, 0)
+    job_started_at = datetime(2025, 4, 1, 12, 1, 0)
+    job_completed_at = datetime(2025, 4, 1, 12, 2, 0)
+
+    enqueued = api_client.post(URL, json=_body())
+    assert enqueued.status_code == 200, enqueued.text
+    job_id = enqueued.json()["data"]["job_id"]
+    job, run = _job_rows(api_db)[0], _analysis_run_rows(api_db)[0]
+    assert job.id == run.job_id == job_id
+
+    job.status = "succeeded"
+    job.attempts = 1
+    job.created_at = job_created_at
+    job.started_at = job_started_at
+    job.completed_at = job_completed_at
+    run.status = "succeeded"
+    run.created_at = run_created_at
+    run.started_at = run_started_at
+    run.completed_at = run_completed_at
+    api_db.commit()
+
+    committed_jobs, committed_runs = _committed_rows(api_engine)
+    assert committed_runs[0].created_at == run_created_at
+    assert committed_runs[0].started_at == run_started_at
+    assert committed_runs[0].completed_at == run_completed_at
+    job_timestamps = {
+        value.isoformat()
+        for value in (
+            committed_jobs[0].created_at,
+            committed_jobs[0].started_at,
+            committed_jobs[0].completed_at,
+        )
+        if value is not None
+    }
+    assert job_timestamps == {
+        job_created_at.isoformat(),
+        job_started_at.isoformat(),
+        job_completed_at.isoformat(),
+    }
+
+    response = api_client.get(f"{URL}/{job_id}")
+
+    assert response.status_code == 200, response.text
+    envelope = response.json()
+    assert envelope["success"] is True
+    assert envelope["error"] is None
+    data = envelope["data"]
+    assert data["created_at"] == run_created_at.isoformat()
+    assert data["started_at"] == run_started_at.isoformat()
+    assert data["completed_at"] == run_completed_at.isoformat()
+    for field in ("created_at", "started_at", "completed_at"):
+        assert datetime.fromisoformat(data[field]).tzinfo is None
+        assert data[field] not in job_timestamps
