@@ -272,3 +272,13 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)
+
+
+class AnalysisRunEnqueueInvariantError(AppException):
+    """Safe invariant failure for analysis-run enqueue/ensure operations."""
+
+    status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+    code = "analysis_run_enqueue_invariant_failed"
+    message = "Analysis run could not be enqueued safely."
+
+
