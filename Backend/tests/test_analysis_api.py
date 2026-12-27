@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.api.dependencies import get_current_user
+from app.api.v1 import analysis as analysis_api
 from app.api.v1.analysis import (
     build_analysis_run_idempotency_key,
     get_analysis_run_max_attempts,
@@ -26,7 +27,9 @@ from app.models.job import Job
 from app.models.repository import Repository
 from app.models.user import User
 from app.models.user_installation_access import UserInstallationAccess
+from app.models.user_session import UserSession
 from app.schemas.analysis import canonical_json
+from app.services.auth_service import AuthService
 from app.services.code_analysis_service import CodeAnalysisService
 from app.services.job_enqueue_service import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -40,6 +43,8 @@ OTHER_USER_ID = "22222222-2222-4222-8222-222222222222"
 INSTALLATION_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 REPO_ID = "33333333-3333-4333-8333-333333333333"
 UNKNOWN_REPO_ID = "44444444-4444-4444-8444-444444444444"
+MISSING_INSTALL_REPO_ID = "55555555-5555-4555-8555-555555555555"
+MISSING_INSTALLATION_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 COMMIT_SHA = "a" * 40
 UPPERCASE_SHA = "A" * 40
 SHA256 = "b" * 64
@@ -67,6 +72,7 @@ def api_engine():
 
     for table in (
         User.__table__,
+        UserSession.__table__,
         GitHubInstallation.__table__,
         UserInstallationAccess.__table__,
         Repository.__table__,
@@ -233,12 +239,75 @@ def test_canonical_40_and_64_hex_sha_are_normalized(
     assert _job_rows(api_db)[0].payload["commit_sha"] == expected
 
 
-def test_unauthenticated_request_is_rejected(api_db, api_settings, api_state) -> None:
+def test_unauthenticated_request_is_rejected(
+    api_db, api_settings, api_state, monkeypatch
+) -> None:
+    def _forbid(*args, **kwargs):
+        pytest.fail("Enqueue or GitHub call attempted without authentication")
+
+    monkeypatch.setattr(analysis_api, "enqueue_executable_job", _forbid)
+    monkeypatch.setattr(httpx.Client, "send", _forbid)
+    monkeypatch.setattr(httpx.AsyncClient, "send", _forbid)
+
     application = create_app(api_settings)
     application.dependency_overrides[get_db] = lambda: api_db
     client = TestClient(application, raise_server_exceptions=False)
     try:
-        response = client.post(URL, json=_body())
+        response = client.post(URL, json=_body(user_id=OTHER_USER_ID))
+    finally:
+        application.dependency_overrides.clear()
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"
+    assert _job_rows(api_db) == []
+
+
+@pytest.mark.parametrize(
+    "session_state",
+    ["missing", "invalid", "expired", "revoked"],
+)
+def test_real_session_authentication_rejections_do_not_enqueue(
+    api_db, api_settings, api_state, monkeypatch, session_state
+) -> None:
+    def _forbid(*args, **kwargs):
+        pytest.fail("Enqueue or GitHub call attempted without valid auth")
+
+    monkeypatch.setattr(analysis_api, "enqueue_executable_job", _forbid)
+    monkeypatch.setattr(httpx.Client, "send", _forbid)
+    monkeypatch.setattr(httpx.AsyncClient, "send", _forbid)
+
+    application = create_app(api_settings)
+    application.dependency_overrides[get_db] = lambda: api_db
+    client = TestClient(application, raise_server_exceptions=False)
+    try:
+        service = AuthService(db=api_db, settings=api_settings)
+        raw_token = service._create_session(api_state["user"])
+        cookie_value = raw_token
+        headers: dict[str, str] = {}
+
+        if session_state == "missing":
+            cookie_value = None
+        elif session_state == "invalid":
+            cookie_value = "not-a-real-session-token"
+        elif session_state == "expired":
+            stored = api_db.scalar(
+                select(UserSession).where(UserSession.user_id == api_state["user"].id)
+            )
+            assert stored is not None
+            stored.expires_at = service._now() - timedelta(seconds=1)
+            api_db.commit()
+        elif session_state == "revoked":
+            service.logout(raw_token)
+
+        if cookie_value is not None:
+            client.cookies.set(api_settings.SESSION_COOKIE_NAME, cookie_value)
+            # Provide matching CSRF so the request reaches session validation and
+            # the rejection is 401 (not 403) for the invalid/expired/revoked cases.
+            csrf = generate_csrf_token(cookie_value, api_settings.TOKEN_ENCRYPTION_KEY)
+            client.cookies.set(api_settings.CSRF_COOKIE_NAME, csrf)
+            headers["X-CSRF-Token"] = csrf
+
+        response = client.post(URL, json=_body(), headers=headers)
     finally:
         application.dependency_overrides.clear()
 
@@ -248,21 +317,59 @@ def test_unauthenticated_request_is_rejected(api_db, api_settings, api_state) ->
 
 
 def test_csrf_is_enforced_when_session_cookie_is_present(
-    api_client, api_settings
+    api_client, api_db, api_settings, monkeypatch
 ) -> None:
+    def _forbid(*args, **kwargs):
+        pytest.fail("GitHub call attempted during DB-only authorization")
+
+    real_enqueue = analysis_api.enqueue_executable_job
+    reject_enqueue = True
+
+    def _guard_enqueue(*args, **kwargs):
+        if reject_enqueue:
+            pytest.fail("Enqueue attempted after CSRF rejection")
+        return real_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(analysis_api, "enqueue_executable_job", _guard_enqueue)
+    monkeypatch.setattr(httpx.Client, "send", _forbid)
+    monkeypatch.setattr(httpx.AsyncClient, "send", _forbid)
+
     session_token = "session-for-csrf"
     api_client.cookies.set(api_settings.SESSION_COOKIE_NAME, session_token)
     rejected = api_client.post(URL, json=_body())
     assert rejected.status_code == 403
     assert rejected.json()["error"]["code"] == "csrf_validation_failed"
+    assert _job_rows(api_db) == []
 
+    reject_enqueue = False
     csrf = generate_csrf_token(session_token, api_settings.TOKEN_ENCRYPTION_KEY)
     api_client.cookies.set(api_settings.CSRF_COOKIE_NAME, csrf)
     accepted = api_client.post(URL, json=_body(), headers={"X-CSRF-Token": csrf})
     assert accepted.status_code == 200, accepted.text
 
 
-def test_repository_ownership_rejection(api_client, api_db, api_state) -> None:
+def test_repository_ownership_rejection(
+    api_client, api_db, api_state, monkeypatch
+) -> None:
+    calls = {"count": 0}
+    real_enqueue = analysis_api.enqueue_executable_job
+
+    def _counting_enqueue(*args, **kwargs):
+        calls["count"] += 1
+        return real_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(analysis_api, "enqueue_executable_job", _counting_enqueue)
+    monkeypatch.setattr(
+        httpx.Client,
+        "send",
+        lambda *args, **kwargs: pytest.fail("GitHub HTTP call attempted"),
+    )
+    monkeypatch.setattr(
+        httpx.AsyncClient,
+        "send",
+        lambda *args, **kwargs: pytest.fail("GitHub HTTP call attempted"),
+    )
+
     api_state["current"] = api_state["other"]
 
     denied = api_client.post(URL, json=_body())
@@ -272,17 +379,81 @@ def test_repository_ownership_rejection(api_client, api_db, api_state) -> None:
     assert denied.json()["error"]["code"] == "not_found"
     assert unknown.status_code == 404
     assert unknown.json()["error"]["code"] == "not_found"
+    assert denied.json() == unknown.json()
+    assert calls["count"] == 0
     assert _job_rows(api_db) == []
 
 
 @pytest.mark.parametrize("lifecycle_field", ["deleted_at", "suspended_at"])
 def test_inactive_installation_rejection(
-    api_client, api_db, api_state, lifecycle_field
+    api_client, api_db, api_state, lifecycle_field, monkeypatch
 ) -> None:
+    monkeypatch.setattr(
+        analysis_api,
+        "enqueue_executable_job",
+        lambda *args, **kwargs: pytest.fail("Enqueue attempted for inactive install"),
+    )
+    monkeypatch.setattr(
+        httpx.Client,
+        "send",
+        lambda *args, **kwargs: pytest.fail("GitHub HTTP call attempted"),
+    )
+    monkeypatch.setattr(
+        httpx.AsyncClient,
+        "send",
+        lambda *args, **kwargs: pytest.fail("GitHub HTTP call attempted"),
+    )
     setattr(api_state["installation"], lifecycle_field, datetime(2026, 12, 26, 10, 0))
     api_db.commit()
 
     response = api_client.post(URL, json=_body())
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+    assert _job_rows(api_db) == []
+
+
+def test_missing_installation_association_is_rejected_without_enqueue(
+    api_client, api_db, api_state, monkeypatch
+) -> None:
+    api_db.add(
+        Repository(
+            id=MISSING_INSTALL_REPO_ID,
+            installation_id=MISSING_INSTALLATION_ID,
+            github_repo_id=5099,
+            name="orphan",
+            full_name="octo/orphan",
+            repo_url="https://github.com/octo/orphan",
+            default_branch="main",
+        )
+    )
+    api_db.add(
+        UserInstallationAccess(
+            id="access-orphan",
+            user_id=api_state["user"].id,
+            installation_id=MISSING_INSTALLATION_ID,
+            access_role="owner",
+        )
+    )
+    api_db.commit()
+
+    monkeypatch.setattr(
+        analysis_api,
+        "enqueue_executable_job",
+        lambda *args, **kwargs: pytest.fail("Enqueue attempted for missing install"),
+    )
+    monkeypatch.setattr(
+        httpx.Client,
+        "send",
+        lambda *args, **kwargs: pytest.fail("GitHub HTTP call attempted"),
+    )
+    monkeypatch.setattr(
+        httpx.AsyncClient,
+        "send",
+        lambda *args, **kwargs: pytest.fail("GitHub HTTP call attempted"),
+    )
+
+    response = api_client.post(URL, json=_body(repository_id=MISSING_INSTALL_REPO_ID))
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
@@ -392,6 +563,8 @@ def test_no_analysis_execution_or_github_calls_during_enqueue(
     assert len(jobs) == 1
     assert jobs[0].job_type == "analysis_run"
     assert jobs[0].status == "queued"
+    assert jobs[0].payload["user_id"] == USER_ID
+    assert jobs[0].payload["user_id"] != OTHER_USER_ID
 
 
 def test_repeated_equivalent_requests_resolve_to_one_job(api_client, api_db) -> None:
