@@ -193,12 +193,8 @@ def to_analysis_job_enqueue_response(job: Any) -> AnalysisJobEnqueueResponse:
 
 
 class AnalysisRunStatusResponse(_StrictModel):
-    """Strict, closed status representation of one ``analysis_run`` job.
-
-    Combines the executable ``jobs`` row status/attempt counters with the
-    corresponding ``analysis_runs`` status when one exists. ``analysis_status``
-    is ``None`` until an AnalysisRun row has reached ``queued``, ``succeeded``,
-    or ``failed``. Timestamps and status mapping are separate later contracts.
+    """Strict status representation combining executable job status,
+    mapped analysis status, retry counters, and analysis lifecycle timestamps.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -210,6 +206,9 @@ class AnalysisRunStatusResponse(_StrictModel):
     analysis_status: AnalysisRunStatus | None
     attempts: int = Field(ge=0)
     max_attempts: int = Field(ge=1, le=MAX_ATTEMPTS)
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
 
     @field_validator("job_id")
     @classmethod
@@ -225,6 +224,13 @@ class AnalysisRunStatusResponse(_StrictModel):
     @classmethod
     def _validate_commit_sha(cls, value: str) -> str:
         return validate_commit_sha(value)
+
+    @field_validator("created_at", "started_at", "completed_at")
+    @classmethod
+    def _validate_naive_utc(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.tzinfo is not None:
+            raise ValueError("timestamps must be naive UTC datetimes")
+        return value
 
 
 class FileReconciliationReport(_StrictModel):

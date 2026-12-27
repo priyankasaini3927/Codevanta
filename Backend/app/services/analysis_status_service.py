@@ -110,4 +110,7 @@ def build_analysis_run_status_response(
         analysis_status=map_job_status_to_analysis_run_status(job.status),
         attempts=job.attempts,
         max_attempts=job.max_attempts,
+        created_at=analysis_run.created_at,
+        started_at=analysis_run.started_at,
+        completed_at=analysis_run.completed_at,
     )

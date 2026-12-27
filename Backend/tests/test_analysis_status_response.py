@@ -1,10 +1,7 @@
-"""Focused tests for Day 9 / M6 analysis-status response construction.
+"""Focused tests for Day 9 / M7 analysis-status response construction.
 
-Uses real (transient) SQLAlchemy ``AnalysisRun`` and ``Job`` model instances
-without any database fixture. Covers field sourcing, response type, integration
-with the M2 job-status mapping, fail-closed rejection of unsupported job
-statuses, and strict validation of other persisted values. Timestamps (M7),
-endpoints (M4/M8/M9/M10), and owner-scoped queries (M3) are out of scope here.
+Covers response field sourcing, status mapping, lifecycle timestamp
+propagation, nullable timestamps, and strict validation.
 """
 
 from __future__ import annotations
@@ -36,6 +33,15 @@ RUN_ID = "66666666-6666-4666-8666-666666666666"
 REPO_ID = "11111111-1111-4111-8111-111111111111"
 COMMIT_SHA = "a" * 40
 
+# Deterministic naive UTC timestamps, deliberately distinct from the Job's
+# timestamps so field sourcing is provable without relying on current time.
+CREATED_AT = datetime(2026, 1, 1, 10, 0, 0)
+STARTED_AT = datetime(2026, 1, 1, 10, 1, 0)
+COMPLETED_AT = datetime(2026, 1, 1, 10, 2, 0)
+JOB_AVAILABLE_AT = datetime(2026, 3, 3, 12, 0, 0)
+JOB_CREATED_AT = datetime(2026, 3, 3, 12, 1, 0)
+JOB_UPDATED_AT = datetime(2026, 3, 3, 12, 2, 0)
+
 EXPECTED_MAPPING: tuple[tuple[str, AnalysisRunStatus], ...] = (
     (JOB_STATUS_QUEUED, "queued"),
     (JOB_STATUS_RUNNING, "queued"),
@@ -59,8 +65,10 @@ def _job(**overrides: Any) -> Job:
         "status": JOB_STATUS_QUEUED,
         "attempts": 1,
         "max_attempts": 3,
-        "available_at": datetime.now(UTC).replace(tzinfo=None),
-        "idempotency_key": "analysis-run:m5-test",
+        "available_at": JOB_AVAILABLE_AT,
+        "created_at": JOB_CREATED_AT,
+        "updated_at": JOB_UPDATED_AT,
+        "idempotency_key": "analysis-run:status-response-test",
     }
     values.update(overrides)
     return Job(**values)
@@ -75,8 +83,9 @@ def _analysis_run(**overrides: Any) -> AnalysisRun:
         # Deliberately different from job.status so tests prove field sourcing.
         "status": JOB_STATUS_FAILED,
         "trigger_type": "manual",
-        "started_at": None,
-        "completed_at": None,
+        "created_at": CREATED_AT,
+        "started_at": STARTED_AT,
+        "completed_at": COMPLETED_AT,
         "error_message": None,
     }
     values.update(overrides)
@@ -95,6 +104,9 @@ def test_builder_returns_response_with_exact_field_values() -> None:
         "analysis_status": "queued",
         "attempts": 1,
         "max_attempts": 3,
+        "created_at": CREATED_AT,
+        "started_at": STARTED_AT,
+        "completed_at": COMPLETED_AT,
     }
 
 
@@ -190,6 +202,9 @@ def test_analysis_status_is_mapped_from_associated_job_status(
         "analysis_status": expected_analysis_status,
         "attempts": 2,
         "max_attempts": 5,
+        "created_at": CREATED_AT,
+        "started_at": STARTED_AT,
+        "completed_at": COMPLETED_AT,
     }
 
 
@@ -216,6 +231,65 @@ def test_builder_does_not_require_a_database_session() -> None:
 
     assert isinstance(response, AnalysisRunStatusResponse)
     assert response.analysis_status == "queued"
+    assert response.created_at == CREATED_AT
+
+
+def test_timestamps_are_copied_from_analysis_run_not_job() -> None:
+    run = _analysis_run()
+    job = _job()
+
+    response = build_analysis_run_status_response(run, job)
+
+    assert response.created_at == run.created_at == CREATED_AT
+    assert response.started_at == run.started_at == STARTED_AT
+    assert response.completed_at == run.completed_at == COMPLETED_AT
+    assert response.created_at not in {job.created_at, job.updated_at, job.available_at}
+    assert response.started_at not in {job.created_at, job.updated_at, job.available_at}
+    assert response.completed_at not in {job.created_at, job.updated_at, job.available_at}
+
+
+@pytest.mark.parametrize(
+    ("started_at", "completed_at"),
+    [
+        (None, None),
+        (STARTED_AT, None),
+        (None, COMPLETED_AT),
+        (STARTED_AT, COMPLETED_AT),
+    ],
+)
+def test_nullable_started_at_and_completed_at_are_preserved(
+    started_at: datetime | None, completed_at: datetime | None
+) -> None:
+    run = _analysis_run(started_at=started_at, completed_at=completed_at)
+
+    response = build_analysis_run_status_response(run, _job())
+
+    assert type(response) is AnalysisRunStatusResponse
+    assert response.created_at == CREATED_AT
+    assert response.started_at == started_at
+    assert response.completed_at == completed_at
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid_value"),
+    [
+        ("created_at", None),
+        ("created_at", "2026-01-01T10:00:00"),
+        ("created_at", datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC)),
+        ("started_at", 123),
+        ("completed_at", "not-a-datetime"),
+        ("completed_at", datetime(2026, 1, 1, 10, 2, 0, tzinfo=UTC)),
+    ],
+)
+def test_invalid_timestamp_values_are_rejected_by_response_schema(
+    field: str, invalid_value: object
+) -> None:
+    run = _analysis_run(**{field: invalid_value})
+
+    with pytest.raises(ValidationError) as exc_info:
+        build_analysis_run_status_response(run, _job())
+
+    assert any(err["loc"] == (field,) for err in exc_info.value.errors())
 
 
 @pytest.mark.parametrize(

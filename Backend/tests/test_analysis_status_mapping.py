@@ -8,6 +8,7 @@ or owner-scoped query behavior is exercised here.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import get_args
 
 import pytest
@@ -97,5 +98,8 @@ def test_mapped_status_is_accepted_by_m1_status_response_schema() -> None:
             analysis_status=map_job_status_to_analysis_run_status(job_status),
             attempts=1,
             max_attempts=3,
+            created_at=datetime(2026, 1, 1, 10, 0, 0),
+            started_at=None,
+            completed_at=None,
         )
         assert response.analysis_status in get_args(AnalysisRunStatus)
