@@ -651,19 +651,11 @@ def test_mysql_terminal_persistence_rollback_removes_transition_and_findings(
     assert findings == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Production defect on MySQL: the insert-conflict replay path holds an "
-        "InnoDB S-lock on uq_analysis_runs_job_id in the caller transaction "
-        "even after SAVEPOINT rollback, so _replay_existing_run's fresh-session "
-        "SELECT ... FOR UPDATE hits error 1205 (lock wait timeout) and maps to "
-        "AnalysisPersistenceError. Reported separately; production code unchanged."
-    ),
-)
 def test_mysql_terminal_persistence_replay_does_not_duplicate_rows_or_findings(
     mysql_factory: sessionmaker[Session],
 ) -> None:
+    """Replaying an existing terminal AnalysisRun must preserve identity
+    and findings without duplicating rows."""
     job_id = _enqueue(mysql_factory, idempotency_key=_key())
     queued = _run_for_job(mysql_factory, job_id)
 
