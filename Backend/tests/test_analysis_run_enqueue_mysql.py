@@ -12,6 +12,7 @@ Run with ``CODEVANTA_TEST_MYSQL_URL`` set to an approved
 
 from __future__ import annotations
 
+import faulthandler
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -19,7 +20,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, select, text
+from sqlalchemy import delete, event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -680,3 +681,401 @@ def test_mysql_terminal_persistence_replay_does_not_duplicate_rows_or_findings(
     ]
     assert len(findings_after_second) == 2
     assert {f.analysis_id for f in findings_after_second} == {queued.id}
+
+
+def test_mysql_concurrent_terminal_persistence_conflict_recovers_on_caller_session(
+    mysql_engine, mysql_factory: sessionmaker[Session]
+) -> None:
+    """A real MySQL 1062 conflict recovers on the caller-owned Session.
+
+    The loser uses READ COMMITTED so its missing-key ``SELECT ... FOR UPDATE``
+    takes no gap lock, while the winner uses fixture-default REPEATABLE READ.
+    Coordinated SQLAlchemy events pause the loser immediately before its
+    AnalysisRun INSERT until the winner has committed, producing a genuine
+    ``uq_analysis_runs_job_id`` duplicate-key error, SAVEPOINT rollback, and
+    single-session ``populate_existing``/``FOR UPDATE`` replay.
+    """
+    assert _assert_repeatable_read(mysql_engine) == "REPEATABLE-READ"
+    job_id = _enqueue(mysql_factory, idempotency_key=_key())
+    # Remove the queued run so both terminal-persistence lookups genuinely miss
+    # while the Job remains intact.
+    with mysql_factory() as setup_session, setup_session.begin():
+        setup_session.execute(delete(Finding))
+        setup_session.execute(
+            delete(AnalysisRun).where(AnalysisRun.job_id == job_id)
+        )
+    jobs_before, runs_before, findings_before = _rows(mysql_factory)
+    assert len(jobs_before) == 1
+    assert runs_before == []
+    assert findings_before == []
+
+    class _Coordinator:
+        """Separate successful DB-event signals from failure/abort wakeups."""
+
+        def __init__(self) -> None:
+            self._cond = threading.Condition()
+            self._success: dict[str, bool] = {
+                "loser_lookup_missed": False,
+                "loser_about_to_insert": False,
+                "winner_lookup_missed": False,
+                "winner_inserted_run": False,
+                "winner_committed": False,
+                "allow_loser_insert": False,
+            }
+            self.failure: BaseException | None = None
+
+        def signal(self, name: str) -> None:
+            with self._cond:
+                if self.failure is None:
+                    self._success[name] = True
+                    self._cond.notify_all()
+
+        def fail(self, exc: BaseException) -> None:
+            with self._cond:
+                if self.failure is None:
+                    self.failure = exc
+                self._cond.notify_all()
+
+        def abort_wakeup(self) -> None:
+            with self._cond:
+                self._cond.notify_all()
+
+        def barrier(self, name: str) -> bool:
+            deadline = time.monotonic() + BARRIER_TIMEOUT_SECONDS
+            with self._cond:
+                while not self._success[name]:
+                    if self.failure is not None:
+                        return False
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.fail(TimeoutError(f"Timed out waiting for {name}"))
+                        return False
+                    self._cond.wait(timeout=remaining)
+                return self.failure is None
+
+    state = _Coordinator()
+    thread_ids: dict[str, int] = {}
+    statements: dict[str, list[str]] = {"winner": [], "loser": []}
+    finding_rows_submitted: dict[str, int] = {"winner": 0, "loser": 0}
+    isolation: dict[str, str] = {}
+    lookups_seen: dict[str, int] = {"winner": 0, "loser": 0}
+    db_errors: list[tuple[str, object, str]] = []
+    recovery_execution_options: list[dict[str, object]] = []
+    loser_observations: dict[str, bool] = {}
+    factory_calls = 0
+    lock = threading.Lock()
+
+    def _spy_factory() -> Session:
+        nonlocal factory_calls
+        factory_calls += 1
+        return mysql_factory()
+
+    def _bound_mdl_wait(connection) -> int:
+        """Capture and bound SESSION lock_wait_timeout before worker tx starts."""
+        with connection.begin():
+            original = int(
+                connection.execute(
+                    text("SELECT @@SESSION.lock_wait_timeout")
+                ).scalar_one()
+            )
+            connection.execute(text("SET SESSION lock_wait_timeout = 2"))
+        return original
+
+    def _restore_mdl_wait(connection, original: int, *, suppress_error: bool) -> None:
+        """Restore SESSION lock_wait_timeout before returning connection to pool."""
+        try:
+            with connection.begin():
+                connection.execute(
+                    text(f"SET SESSION lock_wait_timeout = {original}")
+                )
+        except BaseException:
+            try:
+                # Discard the connection so modified session state cannot be
+                # returned to the pool.
+                connection.invalidate()
+            except BaseException:  # noqa: BLE001, S110 - never mask original error
+                pass
+            if not suppress_error:
+                raise
+
+    def _before_cursor(
+        _conn, _cursor, statement, parameters, _context, executemany
+    ) -> None:
+        ident = threading.get_ident()
+        upper = str(statement).lstrip().upper()
+        with lock:
+            role = next(
+                (name for name, tid in thread_ids.items() if tid == ident), None
+            )
+            if role is not None:
+                statements[role].append(str(statement).strip())
+                if upper.startswith("INSERT INTO FINDINGS"):
+                    finding_rows_submitted[role] += (
+                        len(parameters) if executemany else 1
+                    )
+            should_pause = role == "loser" and upper.startswith(
+                "INSERT INTO ANALYSIS_RUNS"
+            )
+        # Never wait while holding the statement-log lock.
+        if should_pause:
+            state.signal("loser_about_to_insert")
+            if not state.barrier("allow_loser_insert"):
+                raise AssertionError("Loser aborted before insert release")
+
+    def _after_cursor(_conn, _cursor, statement, *_args) -> None:
+        ident = threading.get_ident()
+        upper = str(statement).lstrip().upper()
+        with lock:
+            role = next(
+                (name for name, tid in thread_ids.items() if tid == ident), None
+            )
+            if role is None:
+                return
+            is_locking_lookup = (
+                upper.startswith("SELECT")
+                and "FROM ANALYSIS_RUNS" in upper
+                and "FOR UPDATE" in upper
+            )
+            if is_locking_lookup:
+                lookups_seen[role] += 1
+        if is_locking_lookup and lookups_seen[role] == 1:
+            state.signal(f"{role}_lookup_missed")
+        if role == "winner" and upper.startswith("INSERT INTO ANALYSIS_RUNS"):
+            state.signal("winner_inserted_run")
+
+    def _handle_error(context) -> None:
+        ident = threading.get_ident()
+        with lock:
+            role = next(
+                (name for name, tid in thread_ids.items() if tid == ident), None
+            )
+            if role is None:
+                return
+            original = getattr(context, "original_exception", None)
+            args = getattr(original, "args", ())
+            db_errors.append(
+                (role, args[0] if args else None, str(args[1]) if len(args) > 1 else "")
+            )
+
+    def _orm_execute(orm_execute_state) -> None:
+        ident = threading.get_ident()
+        with lock:
+            role = next(
+                (name for name, tid in thread_ids.items() if tid == ident), None
+            )
+            if (
+                role == "loser"
+                and orm_execute_state.is_select
+                and any(errno == 1062 for _, errno, _ in db_errors)
+            ):
+                recovery_execution_options.append(dict(orm_execute_state.execution_options))
+
+    def _run_loser():
+        with lock:
+            thread_ids["loser"] = threading.get_ident()
+        try:
+            with mysql_engine.connect().execution_options(
+                isolation_level="READ COMMITTED"
+            ) as connection:
+                original_lock_wait_timeout = _bound_mdl_wait(connection)
+                failed = True
+                try:
+                    with (
+                        Session(
+                            bind=connection,
+                            autoflush=False,
+                            expire_on_commit=False,
+                        ) as session,
+                        session.begin(),
+                    ):
+                        # Execute outside `lock`: SQL fires _before_cursor,
+                        # which acquires the same non-reentrant lock here.
+                        loser_isolation = str(
+                            session.execute(
+                                text("SELECT @@transaction_isolation")
+                            ).scalar_one()
+                        ).strip().upper()
+                        with lock:
+                            isolation["loser"] = loser_isolation
+                        loser_tx = session.get_transaction()
+                        assert loser_tx is not None
+                        identity = AnalysisPersistenceService(
+                            session, session_factory=_spy_factory
+                        ).persist_terminal_result(_result(), job_id=job_id)
+                        # The caller-owned transaction must still be active and
+                        # identical after conflict recovery.
+                        loser_observations["in_transaction_after_recovery"] = (
+                            session.in_transaction()
+                        )
+                        loser_observations["same_transaction_after_recovery"] = (
+                            session.get_transaction() is loser_tx
+                        )
+                        assert session.in_transaction()
+                        assert session.get_transaction() is loser_tx
+                    failed = False
+                    return identity
+                finally:
+                    _restore_mdl_wait(
+                        connection,
+                        original_lock_wait_timeout,
+                        suppress_error=failed,
+                    )
+        except BaseException as exc:
+            state.fail(exc)
+            raise
+
+    def _run_winner():
+        with lock:
+            thread_ids["winner"] = threading.get_ident()
+        try:
+            with mysql_engine.connect() as connection:
+                original_lock_wait_timeout = _bound_mdl_wait(connection)
+                failed = True
+                try:
+                    with (
+                        Session(
+                            bind=connection,
+                            autoflush=False,
+                            expire_on_commit=False,
+                        ) as session,
+                        session.begin(),
+                    ):
+                        winner_isolation = str(
+                            session.execute(
+                                text("SELECT @@transaction_isolation")
+                            ).scalar_one()
+                        ).strip().upper()
+                        with lock:
+                            isolation["winner"] = winner_isolation
+                        winner_tx = session.get_transaction()
+                        assert winner_tx is not None
+                        identity = AnalysisPersistenceService(
+                            session, session_factory=mysql_factory
+                        ).persist_terminal_result(_result(), job_id=job_id)
+                        assert session.in_transaction()
+                        assert session.get_transaction() is winner_tx
+                    state.signal("winner_committed")
+                    failed = False
+                    return identity
+                finally:
+                    _restore_mdl_wait(
+                        connection,
+                        original_lock_wait_timeout,
+                        suppress_error=failed,
+                    )
+        except BaseException as exc:
+            state.fail(exc)
+            raise
+
+    futures: list[Future[object]] = []
+    registered: list[tuple[object, str, object]] = []
+    faulthandler.dump_traceback_later(15, exit=False)
+    try:
+        event.listen(mysql_engine, "before_cursor_execute", _before_cursor)
+        registered.append((mysql_engine, "before_cursor_execute", _before_cursor))
+        event.listen(mysql_engine, "after_cursor_execute", _after_cursor)
+        registered.append((mysql_engine, "after_cursor_execute", _after_cursor))
+        event.listen(mysql_engine, "handle_error", _handle_error)
+        registered.append((mysql_engine, "handle_error", _handle_error))
+        event.listen(Session, "do_orm_execute", _orm_execute)
+        registered.append((Session, "do_orm_execute", _orm_execute))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            loser_future = pool.submit(_run_loser)
+            futures.append(loser_future)
+            ordered = state.barrier("loser_lookup_missed") and state.barrier(
+                "loser_about_to_insert"
+            )
+            if ordered:
+                winner_future = pool.submit(_run_winner)
+                futures.append(winner_future)
+                ordered = (
+                    state.barrier("winner_lookup_missed")
+                    and state.barrier("winner_inserted_run")
+                    and state.barrier("winner_committed")
+                )
+            if ordered:
+                state.signal("allow_loser_insert")
+
+            # Always collect every submitted future and preserve the first error.
+            for future in futures:
+                try:
+                    future.result(timeout=TASK_TIMEOUT_SECONDS)
+                except BaseException as exc:  # noqa: BLE001 - re-raised below
+                    state.fail(exc)
+
+        if state.failure is not None:
+            raise state.failure
+        assert mysql_engine.pool.checkedout() == 0
+
+        winner_identity = winner_future.result()
+        loser_identity = loser_future.result()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        state.abort_wakeup()
+        for target, identifier, listener in registered:
+            event.remove(target, identifier, listener)
+
+    assert isolation == {"winner": "REPEATABLE-READ", "loser": "READ-COMMITTED"}
+    assert lookups_seen == {"winner": 1, "loser": 2}
+    # Exactly one real DB error: InnoDB ER_DUP_ENTRY on the job_id unique index.
+    assert len(db_errors) == 1
+    assert db_errors[0][0] == "loser"
+    assert db_errors[0][1] == 1062
+    assert "uq_analysis_runs_job_id" in db_errors[0][2]
+
+    loser_sql = statements["loser"]
+    savepoint_idx = next(
+        i for i, sql in enumerate(loser_sql) if sql.upper().startswith("SAVEPOINT")
+    )
+    insert_idx = next(
+        i
+        for i, sql in enumerate(loser_sql)
+        if sql.upper().startswith("INSERT INTO ANALYSIS_RUNS")
+    )
+    rollback_idx = next(
+        i
+        for i, sql in enumerate(loser_sql)
+        if sql.upper().startswith("ROLLBACK TO SAVEPOINT")
+    )
+    recovery_idx = next(
+        i
+        for i in range(rollback_idx + 1, len(loser_sql))
+        if loser_sql[i].upper().startswith("SELECT")
+        and "FROM ANALYSIS_RUNS" in loser_sql[i].upper()
+        and "FOR UPDATE" in loser_sql[i].upper()
+    )
+    assert savepoint_idx < insert_idx < rollback_idx < recovery_idx
+    assert len(recovery_execution_options) == 1
+    assert recovery_execution_options[0].get("populate_existing") is True
+    assert factory_calls == 0
+    assert loser_observations == {
+        "in_transaction_after_recovery": True,
+        "same_transaction_after_recovery": True,
+    }
+
+    winner_sql = statements["winner"]
+    assert any(
+        sql.upper().startswith("INSERT INTO ANALYSIS_RUNS") for sql in winner_sql
+    )
+    assert any(sql.upper().startswith("INSERT INTO FINDINGS") for sql in winner_sql)
+    assert finding_rows_submitted["winner"] == 2
+
+    assert loser_identity == winner_identity
+    assert loser_identity.job_id == job_id
+    assert loser_identity.repository_id == REPO_ID
+    assert loser_identity.commit_sha == COMMIT_SHA
+    assert loser_identity.status == ANALYSIS_STATUS_SUCCEEDED
+
+    jobs, runs, findings = _rows(mysql_factory)
+    assert len(jobs) == 1
+    assert len(runs) == 1
+    assert runs[0].id == winner_identity.id
+    assert runs[0].job_id == job_id
+    assert runs[0].repository_id == REPO_ID
+    assert runs[0].commit_sha == COMMIT_SHA
+    assert runs[0].status == ANALYSIS_STATUS_SUCCEEDED
+    assert len(findings) == 2
+    assert len({finding.id for finding in findings}) == 2
+    assert {finding.analysis_id for finding in findings} == {winner_identity.id}
+    assert {finding.status for finding in findings} == {FINDING_STATUS_OPEN}
