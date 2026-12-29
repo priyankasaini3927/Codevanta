@@ -8,13 +8,14 @@ only the persistence boundary is exercised. Real-MySQL coverage lives in
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from pymysql.err import IntegrityError as PyMySQLIntegrityError
 from sqlalchemy import create_engine, event, select, text
+from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -239,6 +240,28 @@ def _force_lookup_job_id(
     monkeypatch.setattr(analysis_persistence_service, "select", _select)
 
 
+def _miss_first_job_lookup(
+    monkeypatch: pytest.MonkeyPatch, *, job_id: str = JOB_ID
+) -> None:
+    """Simulate a concurrent winner committing after the pre-insert lookup."""
+
+    real_load = AnalysisPersistenceService._load_existing_run_for_job
+    missed = False
+
+    def _load(
+        self: AnalysisPersistenceService, jid: str, *, for_update: bool
+    ) -> AnalysisRun | None:
+        nonlocal missed
+        if not missed and jid == job_id:
+            missed = True
+            return None
+        return real_load(self, jid, for_update=for_update)
+
+    monkeypatch.setattr(
+        AnalysisPersistenceService, "_load_existing_run_for_job", _load
+    )
+
+
 def test_complete_result_persists_run_and_findings_atomically(
     session_factory: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,
@@ -448,7 +471,7 @@ def test_different_job_ids_persist_same_repository_commit_independently(
     assert len(findings) == 4
 
 
-def test_unique_conflict_recovery_uses_fresh_session(
+def test_unique_conflict_recovery_uses_existing_session(
     session_factory: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -469,6 +492,7 @@ def test_unique_conflict_recovery_uses_fresh_session(
     assert len(created) == 1
     write_session = created[0]
 
+    _miss_first_job_lookup(monkeypatch)
     replay = analysis_run_handler.persist_analysis_run_result(
         session_factory=_tracking_factory,
         payload=_payload(),
@@ -477,13 +501,12 @@ def test_unique_conflict_recovery_uses_fresh_session(
     )
 
     assert replay == first
-    assert len(created) == 3
-    conflict_session, fresh_session = created[1], created[2]
+    # Only the caller's session is opened; conflict recovery must not open a
+    # second overlapping session.
+    assert len(created) == 2
+    conflict_session = created[1]
     assert conflict_session is not write_session
-    assert fresh_session is not conflict_session
-    assert fresh_session is not write_session
     assert not conflict_session.in_transaction()
-    assert not fresh_session.in_transaction()
 
 
 def test_matching_job_repository_and_commit_permits_replay(
@@ -1023,7 +1046,7 @@ def test_actual_job_id_conflict_uses_savepoint_and_preserves_caller_session(
         created.append(session)
         return session
 
-    monkeypatch.setattr(analysis_persistence_service, "uuid4", lambda: EXISTING_RUN_ID)
+    _miss_first_job_lookup(monkeypatch)
     original_close = Session.close
 
     def _recording_close(self: Session) -> None:
@@ -1046,12 +1069,10 @@ def test_actual_job_id_conflict_uses_savepoint_and_preserves_caller_session(
     assert identity.commit_sha == COMMIT_SHA
     # Only the caller/context-manager close of the original session occurs.
     # The conflicting insert is isolated by SAVEPOINT; service must not close/rollback it.
-    assert events == ["open", "open", "close"]
-    assert len(created) == 2
-    caller_session, fresh_session = created
-    assert caller_session is not fresh_session
+    assert events == ["open", "close"]
+    assert len(created) == 1
+    caller_session = created[0]
     assert not caller_session.in_transaction()
-    assert not fresh_session.in_transaction()
 
 
 def test_duplicate_analysis_run_id_does_not_trigger_replay(
@@ -1214,7 +1235,7 @@ def test_replay_check_failure_preserves_safe_error_without_mutating_caller_sessi
 ) -> None:
     _forbid_non_persistence_work(monkeypatch)
     _insert_run(session_factory)
-    monkeypatch.setattr(analysis_persistence_service, "uuid4", lambda: EXISTING_RUN_ID)
+    _miss_first_job_lookup(monkeypatch)
 
     def _boom_replay(self, job_id, result, *, expected_status):  # type: ignore[no-untyped-def]
         raise RuntimeError(f"replay leaked {SECRET_DETAIL}")
@@ -1354,3 +1375,226 @@ def test_same_status_replay_succeeds_without_duplicating_findings(
     with session_factory() as session:
         assert len(list(session.scalars(select(AnalysisRun)).all())) == 1
     assert _finding_state(session_factory) == findings_before
+
+
+def test_matching_failed_replay_returns_original_identity_without_changes(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_non_persistence_work(monkeypatch)
+    first = analysis_run_handler.persist_analysis_run_result(
+        session_factory=session_factory,
+        payload=_payload(),
+        result=_result(
+            outcome="failed",
+            findings=[],
+            error_message="static_analysis_unavailable",
+        ),
+        job_id=JOB_ID,
+    )
+    assert first.status == ANALYSIS_STATUS_FAILED
+
+    with session_factory() as session:
+        original = session.get(AnalysisRun, first.id)
+        assert original is not None
+        original_times = (original.started_at, original.completed_at)
+        original_created_at = original.created_at
+
+    later = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1)
+    replay_result = _result(
+        outcome="failed",
+        findings=[],
+        error_message="different_safe_error",
+    )
+    replay_result.started_at = later
+    replay_result.completed_at = later
+    second = analysis_run_handler.persist_analysis_run_result(
+        session_factory=session_factory,
+        payload=_payload(),
+        result=replay_result,
+        job_id=JOB_ID,
+    )
+
+    assert second == first
+    assert second.id == first.id
+    assert second.status == ANALYSIS_STATUS_FAILED
+    assert replay_result.summary.persisted_finding_count == 0
+    with session_factory() as session:
+        runs = list(session.scalars(select(AnalysisRun)).all())
+        findings = list(session.scalars(select(Finding)).all())
+    assert len(runs) == 1
+    assert (runs[0].started_at, runs[0].completed_at) == original_times
+    assert runs[0].created_at == original_created_at
+    assert runs[0].error_message == "static_analysis_unavailable"
+    assert findings == []
+
+
+def test_conflict_fallback_uses_caller_session_and_preserves_outer_transaction(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_non_persistence_work(monkeypatch)
+    _insert_run(session_factory)
+    _insert_finding(session_factory)
+    findings_before = _finding_state(session_factory)
+    _miss_first_job_lookup(monkeypatch)
+    monkeypatch.setattr(
+        AnalysisPersistenceService,
+        "_supports_for_update",
+        staticmethod(lambda _session: True),
+    )
+
+    factory_calls: list[Session] = []
+
+    def _tracking_factory() -> Session:
+        session = session_factory()
+        factory_calls.append(session)
+        return session
+
+    with session_factory() as caller:
+        caller.begin()
+        outer_tx = caller.get_transaction()
+        assert outer_tx is not None
+
+        real_scalar = caller.scalar
+        real_commit = caller.commit
+        real_rollback = caller.rollback
+        real_close = caller.close
+        scalar_statements: list[Any] = []
+        lifecycle: list[str] = []
+
+        def _spy_scalar(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            scalar_statements.append(statement)
+            return real_scalar(statement, *args, **kwargs)
+
+        def _spy_commit() -> None:
+            lifecycle.append("commit")
+            real_commit()
+
+        def _spy_rollback() -> None:
+            lifecycle.append("rollback")
+            real_rollback()
+
+        def _spy_close() -> None:
+            lifecycle.append("close")
+            real_close()
+
+        monkeypatch.setattr(caller, "scalar", _spy_scalar)
+        monkeypatch.setattr(caller, "commit", _spy_commit)
+        monkeypatch.setattr(caller, "rollback", _spy_rollback)
+        monkeypatch.setattr(caller, "close", _spy_close)
+
+        identity = AnalysisPersistenceService(
+            caller, session_factory=_tracking_factory
+        ).persist_terminal_result(_result(), job_id=JOB_ID)
+
+        assert identity.id == EXISTING_RUN_ID
+        assert identity.job_id == JOB_ID
+        assert identity.repository_id == REPO_ID
+        assert identity.commit_sha == COMMIT_SHA
+        assert identity.status == ANALYSIS_STATUS_SUCCEEDED
+        # Replay ran on caller itself: no second session, no commit/rollback/close.
+        assert factory_calls == []
+        assert lifecycle == []
+        assert caller.in_transaction()
+        assert caller.get_transaction() is outer_tx
+
+        # The fallback lookup is a populate_existing locking read on self.db.
+        assert len(scalar_statements) == 1
+        statement = scalar_statements[0]
+        assert statement.get_execution_options().get("populate_existing") is True
+        assert "FOR UPDATE" in str(statement.compile(dialect=mysql.dialect()))
+
+        assert len(list(caller.scalars(select(AnalysisRun)).all())) == 1
+        caller.commit()
+        assert not caller.in_transaction()
+        assert lifecycle == ["commit"]
+
+    with session_factory() as check:
+        assert len(list(check.scalars(select(AnalysisRun)).all())) == 1
+    assert _finding_state(session_factory) == findings_before
+
+
+@pytest.mark.parametrize(
+    ("case", "winner_status", "winner_repo_id", "winner_commit_sha"),
+    [
+        ("missing", ANALYSIS_STATUS_SUCCEEDED, REPO_ID, COMMIT_SHA),
+        ("queued", "queued", REPO_ID, COMMIT_SHA),
+        ("repository", ANALYSIS_STATUS_SUCCEEDED, OTHER_REPO_ID, COMMIT_SHA),
+        ("commit", ANALYSIS_STATUS_SUCCEEDED, REPO_ID, OTHER_COMMIT_SHA),
+        ("status", ANALYSIS_STATUS_FAILED, REPO_ID, COMMIT_SHA),
+    ],
+)
+def test_conflict_fallback_rejects_unusable_winners_on_caller_session(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    winner_status: str,
+    winner_repo_id: str,
+    winner_commit_sha: str,
+) -> None:
+    _forbid_non_persistence_work(monkeypatch)
+    _insert_run(
+        session_factory,
+        repository_id=winner_repo_id,
+        commit_sha=winner_commit_sha,
+        status=winner_status,
+    )
+
+    if case == "missing":
+        real_load = AnalysisPersistenceService._load_existing_run_for_job
+
+        def _always_miss(
+            self: AnalysisPersistenceService, jid: str, *, for_update: bool
+        ) -> AnalysisRun | None:
+            if jid == JOB_ID:
+                return None
+            return real_load(self, jid, for_update=for_update)
+
+        monkeypatch.setattr(
+            AnalysisPersistenceService, "_load_existing_run_for_job", _always_miss
+        )
+    else:
+        _miss_first_job_lookup(monkeypatch)
+
+    factory_calls: list[Session] = []
+
+    def _tracking_factory() -> Session:
+        session = session_factory()
+        factory_calls.append(session)
+        return session
+
+    with session_factory() as caller:
+        caller.begin()
+        outer_tx = caller.get_transaction()
+        real_close = caller.close
+        close_calls: list[str] = []
+
+        def _spy_close() -> None:
+            close_calls.append("close")
+            real_close()
+
+        monkeypatch.setattr(caller, "close", _spy_close)
+
+        with pytest.raises(AnalysisPersistenceError):
+            AnalysisPersistenceService(
+                caller, session_factory=_tracking_factory
+            ).persist_terminal_result(_result(), job_id=JOB_ID)
+
+        assert factory_calls == []
+        assert close_calls == []
+        assert caller.in_transaction()
+        assert caller.get_transaction() is outer_tx
+        assert caller.execute(text("SELECT 1")).scalar_one() == 1
+        caller.rollback()
+        assert not caller.in_transaction()
+
+    with session_factory() as check:
+        runs = list(check.scalars(select(AnalysisRun)).all())
+        findings = list(check.scalars(select(Finding)).all())
+    assert len(runs) == 1
+    assert runs[0].id == EXISTING_RUN_ID
+    assert runs[0].status == winner_status
+    assert runs[0].repository_id == winner_repo_id
+    assert runs[0].commit_sha == winner_commit_sha
+    assert findings == []

@@ -9,11 +9,13 @@ rolls back, or closes the caller-owned Session. The caller must provide an
 active transaction before invoking persistence.
 
 When a ``job_id`` is supplied, ``AnalysisRun.job_id`` uniqueness provides
-job-level idempotency. On a uniqueness conflict, a SAVEPOINT isolates the
-conflicting insert, then a fresh-session read-only check verifies ``job_id``,
-``repository_id``, ``commit_sha``, and terminal status before treating the
-conflict as a successful replay; any missing, mismatched, or queued winner is a
-safe failure.
+job-level idempotency. An existing row is handled directly: a queued row is
+updated to its terminal state and a matching terminal row is replayed without
+further writes. On a concurrent uniqueness conflict, a SAVEPOINT isolates the
+conflicting insert, then a read-only check on the caller-owned session verifies
+``job_id``, ``repository_id``, ``commit_sha``, and terminal status before
+treating the conflict as a successful replay; any missing, mismatched, or queued
+winner is a safe failure.
 """
 
 from __future__ import annotations
@@ -218,7 +220,7 @@ class AnalysisPersistenceService:
         in place, and replays only an already-matching terminal row. When no
         AnalysisRun exists for ``job_id``, the legacy terminal insert path is
         preserved. Exact ``uq_analysis_runs_job_id`` conflicts are isolated with a
-        SAVEPOINT and then resolved by a read-only fresh-session replay check.
+        SAVEPOINT and then resolved by a read-only replay check on ``self.db``.
         """
 
         if result.outcome == "failed":
@@ -248,7 +250,7 @@ class AnalysisPersistenceService:
         except _AnalysisJobConflict:
             assert job_id is not None
             # The conflicting insert was isolated by SAVEPOINT; the caller-owned
-            # outer transaction remains active. Replay is read-only.
+            # outer transaction remains active. Replay is read-only on self.db.
             return self._replay_existing_run(job_id, result, expected_status=status)
         except AnalysisPersistenceError:
             raise
@@ -285,7 +287,8 @@ class AnalysisPersistenceService:
         try:
             if job_id is not None:
                 existing = self._load_existing_run_for_job(job_id, for_update=True)
-                if existing is not None and existing.status == "queued":
+                if existing is not None:
+                    is_queued = existing.status == "queued"
                     identity = self._persist_existing_run(
                         existing,
                         result=result,
@@ -296,9 +299,7 @@ class AnalysisPersistenceService:
                         findings=findings,
                         error_message=error_message,
                     )
-                    return identity, findings
-                # Existing terminal row: preserve legacy insert->conflict->replay
-                # path so existing replay/session semantics remain unchanged.
+                    return identity, (findings if is_queued else [])
 
             run_id = str(uuid4())
             run = AnalysisRun(
@@ -460,37 +461,29 @@ class AnalysisPersistenceService:
     ) -> PersistedAnalysisRun:
         """Read-only replay check after an exact job_id uniqueness conflict.
 
-        The winner row is read in a fresh session with ``FOR UPDATE`` where
-        supported so MySQL REPEATABLE READ cannot return a stale snapshot.
-        This method never mutates AnalysisRun rows, never inserts findings, and
-        never transitions queued rows. A queued winner or mismatch is a safe error.
+        The winner row is read through the caller-owned ``self.db`` Session with
+        ``populate_existing=True`` and ``FOR UPDATE`` where supported so MySQL
+        REPEATABLE READ cannot return a stale snapshot, without opening an
+        overlapping Session. This method never mutates AnalysisRun rows, never
+        inserts findings, never transitions queued rows, and never commits,
+        rolls back, or closes ``self.db``. A missing, queued, or mismatched winner
+        is a safe error.
         """
 
-        if self.session_factory is None:
-            raise AnalysisPersistenceError() from None
         try:
-            with self.session_factory() as fresh, fresh.begin():
-                statement = (
-                    select(AnalysisRun)
-                    .where(AnalysisRun.job_id == job_id)
-                    .execution_options(populate_existing=True)
-                )
-                if self._supports_for_update(fresh):
-                    statement = statement.with_for_update()
-                existing = fresh.scalar(statement)
-                if existing is None:
-                    raise AnalysisPersistenceError() from None
-                if (
-                    existing.job_id != job_id
-                    or existing.repository_id != result.repository_id
-                    or existing.commit_sha != result.commit_sha
-                ):
-                    raise AnalysisPersistenceError() from None
-                if existing.status == expected_status:
-                    return self._identity(existing)
-                # Queued winner or terminal-status mismatch: fail safely.
-                # No transition/findings are written in this fresh session.
+            if not self.db.in_transaction():
                 raise AnalysisPersistenceError() from None
+            existing = self._load_existing_run_for_job(job_id, for_update=True)
+            if existing is None:
+                raise AnalysisPersistenceError() from None
+            self._validate_existing_run_identity(
+                existing, job_id=job_id, result=result
+            )
+            if existing.status == expected_status:
+                return self._identity(existing)
+            # Queued winner or terminal-status mismatch: fail safely.
+            # No transition or findings are written during replay.
+            raise AnalysisPersistenceError() from None
         except AnalysisPersistenceError:
             raise
         except Exception:  # noqa: BLE001 - map any unexpected failure to a safe generic error
