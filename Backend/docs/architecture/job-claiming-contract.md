@@ -2,9 +2,11 @@
 
 ## Status
 
-**This document defines a planned architecture. Atomic claiming is NOT implemented.**
+**This document defines the approved conditional-UPDATE CAS architecture. Atomic claiming, the worker runtime, and lease fencing are implemented.**
 
-The repository currently provides the lifecycle contract, the `jobs` table schema and constraints, worker runtime contracts (typed handoff objects and errors), a handler registry, and a read-only discovery query. There is no claim service, no claim query, no lease writer, no fencing check on state changes, no heartbeat writer, no reaper, and no worker loop/dispatch.
+The repository provides `app/worker/claim.py` (claim-request validation), `app/worker/claim_service.py` (`claim_executable_jobs`: conditional `UPDATE` CAS with eligibility rechecks, canonical UUID lease-token creation, and same-transaction readback), `app/worker/runtime.py` (`WorkerRuntime` poll loop, claiming, handler dispatch, timeout, and graceful shutdown), `app/worker/bootstrap.py` and `app/worker/__main__.py` (default registry and entrypoint), and lease-fenced completion, failure, heartbeat, and recovery services (`app/worker/{completion_service,failure_service,heartbeat_service,recovery_service,lease,lease_predicates}.py`). SQLite and opt-in MySQL test modules exist for these components (§11).
+
+**Implemented services not integrated into `WorkerRuntime`:** heartbeat renewal (`app/worker/heartbeat_service.py`) and expired-lease recovery/reaper (`app/worker/recovery_service.py`) exist as caller-owned services with test modules, but `WorkerRuntime` does not invoke them. **Still incomplete:** retry backoff and an automatic-retry field-reset helper are not implemented (`app/core/job_lifecycle.py` provides `manual_requeue_values()` only). This status correction does not assert test execution or production readiness.
 
 The authoritative lifecycle definitions remain in `app/core/job_lifecycle.py`. Database-level job invariants remain in `app/models/job.py` and the job migrations. Discovery behavior is specified in `docs/architecture/job-discovery-contract.md`. This document introduces no new lifecycle constants, new exception classes, or new schema.
 
@@ -30,7 +32,7 @@ Claiming is the write-side continuation of read-only discovery:
 
 ### Explicitly excluded functionality
 
-The following are **out of scope** for this contract and are not implemented by claiming:
+The following are **out of scope** for this contract and are not implemented by claiming (they belong to other worker components; see Status and §9):
 
 - Handler execution and dispatch.
 - Worker process entrypoint, poll loop, graceful shutdown, and concurrency control.
@@ -52,7 +54,7 @@ All references below are to implemented repository code.
 | `DiscoveredJob` | `app/worker/discovery.py` | Frozen, slotted dataclass exposing only `id`, `job_type`, `available_at`, `attempts`, `max_attempts`. No payload, lease, or ownership data. |
 | `ClaimedJob` | `app/worker/contracts.py` | Frozen, slotted handoff object with `job_id`, `job_type`, `payload`, `attempts`, `max_attempts`, `lease_token`, `lease_expires_at`, and optional `correlation_id`, `available_at`, `started_at`. Validates job id, exact executable job type, payload against the registered Pydantic schema, attempt budget, canonical UUID lease token, and naive-UTC datetimes. |
 | `JobExecutionContext` | `app/worker/contracts.py` | Injects `job`, validated `worker_id`, `settings`, a `clock` callable, and a `session_factory` callable. Holds no persistence surface. |
-| `JobExecutionResult`, `JobOutcome`, `JobFailureClass` | `app/worker/contracts.py` | Typed, validated handler outcome contracts. The worker runtime (not implemented) owns lifecycle transitions. |
+| `JobExecutionResult`, `JobOutcome`, `JobFailureClass` | `app/worker/contracts.py` | Typed, validated handler outcome contracts. The implemented worker runtime (`app/worker/runtime.py`) owns lifecycle transitions. |
 | `HandlerRegistry` | `app/worker/registry.py` | Immutable mapping of executable job type to one handler instance. Reuses `contracts._validate_executable_job_type`; never invokes `run()`. |
 | Worker errors | `app/worker/errors.py` | `WorkerJobError`, `RetryableJobError`, `TerminalJobError`, and `LeaseLostError` (`"Worker job lease is no longer owned by this worker."`). No claim-specific error class exists or is proposed. |
 | Lifecycle constants and transitions | `app/core/job_lifecycle.py` | `JOB_KIND_EXECUTABLE`, `JOB_STATUS_QUEUED`, `JOB_STATUS_RUNNING`, `MIN_ATTEMPTS=0`, `MAX_ATTEMPTS=2_147_483_647`, `EXECUTABLE_JOB_TYPES`, `validate_attempt_budget`, `can_automatically_retry`, `can_transition_executable_status`, `manual_requeue_values`. `queued -> running` is an allowed transition. |
@@ -149,10 +151,10 @@ The claim service follows the enqueue service's ownership convention exactly:
 ## 7. Lease ownership
 
 - `lease_token` is the authoritative executable ownership/fencing field (`app/models/job.py`, `String(36)`, canonical `str(uuid.uuid4())`). A worker owns a running job only while it can prove possession of that token.
-- `lease_expires_at` defines when the lease expires and the execution becomes a recovery candidate. It is a naive UTC `DATETIME`; no heartbeat writer exists yet.
+- `lease_expires_at` defines when the lease expires and the execution becomes a recovery candidate. It is a naive UTC `DATETIME`; `app/worker/heartbeat_service.py` can renew it when invoked by a caller, but `WorkerRuntime` does not wire heartbeat renewal.
 - `started_at` records when the claim succeeded.
 - `locked_at` and `locked_by` are legacy marker-job fields retained for historical marker rows. **Executable claims must never read or write them.** They are not ownership for executable work.
-- `worker_heartbeat_at` is reserved for a future heartbeat contract; no writer exists, and claiming must not treat it as authoritative.
+- `worker_heartbeat_at` is written by `app/worker/heartbeat_service.py` when a caller invokes heartbeat renewal; `WorkerRuntime` does not invoke that service, and claiming must not treat this field as authoritative.
 - There is no dedicated worker-owner column for executable jobs. Worker attribution for logs and context comes from validated `worker_id` and `correlation_id`, not from legacy lock columns.
 
 ## 8. Error and failure behaviour
@@ -171,13 +173,13 @@ No new exception classes are introduced. Behavior for each case:
 
 ## 9. Fencing and future lifecycle integration
 
-**Claiming alone does not prevent a stale worker from writing.** It establishes ownership by issuing a lease token; it does not enforce that token on later writes. Once runtime execution exists, every terminal or retry write must compare the current `jobs.lease_token` with the token held in `ClaimedJob` and raise the existing `LeaseLostError` (`app/worker/errors.py`) when ownership has been lost. This is the fencing contract; it is not implemented by this document or by claiming.
+**Claiming alone does not prevent a stale worker from writing.** It establishes ownership by issuing a lease token; it does not enforce that token on later writes. Every terminal or retry write must compare the current `jobs.lease_token` with the token held in `ClaimedJob` and raise the existing `LeaseLostError` (`app/worker/errors.py`) when ownership has been lost. That fencing contract is implemented: `app/worker/lease_predicates.py` builds the exact-token live-lease predicate (compiled with binary collation on MySQL), `app/worker/completion_service.py` and `app/worker/failure_service.py` use it in conditional `UPDATE`s, and `app/worker/runtime.py` passes `ClaimedJob.lease_token` and handles `LeaseLostError` on completion/failure persistence.
 
-Additional future dependencies explicitly out of scope:
+Additional dependencies not covered by claiming:
 
-- **Automatic-retry field-reset helper is missing.** `app/core/job_lifecycle.py` provides `manual_requeue_values(now)` for explicit operator requeues (resets `attempts` to zero and clears lease/heartbeat/error fields), and `can_transition_executable_status()` permits automatic `failed -> queued` and `running -> queued` retries while budget remains. There is no helper that produces the field values for an automatic retry requeue. Without one, an implementation could leave stale `lease_token`, `lease_expires_at`, or `worker_heartbeat_at` values on a requeued job and admit a claim with ambiguous ownership. A future automatic-retry operation must clear those fields before the job becomes claimable again.
-- **Expired-job reaper is missing.** No component scans expired `lease_expires_at` on `running` executable jobs. A future reaper must requeue or terminally fail such jobs without incrementing `attempts` again (the abandoned start was already counted on claim), and must use the same fenced write path.
-- Heartbeat renewal, retry backoff scheduling, graceful shutdown, and handler dispatch are likewise future work.
+- **Automatic-retry field-reset helper is still missing.** `app/core/job_lifecycle.py` provides `manual_requeue_values(now)` for explicit operator requeues (resets `attempts` to zero and clears lease/heartbeat/error fields), and `can_transition_executable_status()` permits automatic `failed -> queued` and `running -> queued` retries while budget remains. There is no helper that produces the field values for an automatic retry requeue. Without one, an implementation could leave stale `lease_token`, `lease_expires_at`, or `worker_heartbeat_at` values on a requeued job and admit a claim with ambiguous ownership. A future automatic-retry operation must clear those fields before the job becomes claimable again.
+- **Expired-lease recovery/reaper service exists but is not wired into `WorkerRuntime`.** `app/worker/recovery_service.py` (`recover_expired_executable_job`) conditionally recovers one expired `lease_expires_at` on a `running` executable job to `queued` or `exhausted` without incrementing `attempts` again (the abandoned start was already counted on claim), using the same fenced token identity. No runtime loop invokes it; scheduling reaper scans remains open.
+- **Heartbeat renewal and retry backoff scheduling are not integrated into the runtime.** `app/worker/heartbeat_service.py` (`heartbeat_executable_job`) exists as a caller-owned service with `LeaseLostError` fencing, but `app/worker/runtime.py` does not call it. Retry backoff scheduling is not implemented. Graceful shutdown (`app/worker/shutdown.py`) and handler dispatch (`app/worker/runtime.py`, `app/worker/bootstrap.py`) are implemented.
 
 ## 10. MySQL compatibility
 
@@ -199,9 +201,11 @@ Additional future dependencies explicitly out of scope:
 - `Backend/tests/test_worker_contracts.py`, `test_worker_registry.py`, `test_worker_config.py`, `test_worker_architecture.py`: worker foundation tests for contracts, registry, config validation, and infrastructure-free architecture boundaries.
 - `Backend/tests/test_job_enqueue_mysql.py`: existing scratch-DB concurrency pattern (`threading.Barrier`, `ThreadPoolExecutor`, `REPEATABLE-READ` assertion) to be reused, not modified.
 
-### Planned tests (NOT yet written or run)
+### Implemented test modules (presence verified; not executed by this status correction)
 
-SQLite unit tests — `Backend/tests/test_worker_claim.py`:
+The previously planned test modules now exist: `Backend/tests/test_worker_claim.py` (SQLite unit tests, e.g. `test_eligible_queued_job_transitions_to_running`, `test_claim_increments_attempts_exactly_once`, `test_claim_generates_canonical_uuid_lease_token`, `test_marker_jobs_cannot_be_claimed`, `test_claim_does_not_control_transaction`, `test_claim_follows_discovery_order`, `test_claim_statement_contains_all_cas_predicates_and_no_legacy_locks`, `test_claim_contract_failure_propagates_and_caller_rollback_restores_row`) and `Backend/tests/test_worker_claim_mysql.py` (opt-in MySQL tests, e.g. `test_claim_mysql_two_concurrent_claimers_one_winner`, `test_claim_mysql_revalidates_eligibility_after_discovery`, `test_claim_mysql_lease_values_use_utc_second_precision`, `test_claim_mysql_caller_rollback_restores_original_row`). Related runtime/service test modules exist as well: `test_worker_runtime.py`, `test_worker_completion.py`, `test_worker_failure.py`, `test_worker_heartbeat.py`, `test_worker_recovery.py`, `test_worker_lease.py`, `test_worker_lease_predicates.py`, `test_worker_shutdown.py`, `test_worker_timeout.py` (and opt-in `*_mysql.py` counterparts where present). The enumerated design checklist below is preserved as originally specified; this note does not assert test execution or pass results.
+
+SQLite unit test checklist — `Backend/tests/test_worker_claim.py`:
 
 1. Successful claim sets `status=running`, `attempts+1`, canonical UUID `lease_token`, `lease_expires_at`, `started_at`; no other fields change; returns a valid `ClaimedJob`.
 2. `attempts` increments exactly once per successful claim; a second claim of the same row affects zero rows and does not increment.
@@ -212,7 +216,7 @@ SQLite unit tests — `Backend/tests/test_worker_claim.py`:
 7. Invalid `now`, `limit`, `job_type`, `worker_id`, and lease duration fail closed before any SQL.
 8. `ClaimedJob` construction failure propagates and leaves no claimed state after caller rollback.
 
-MySQL integration/concurrency tests — `Backend/tests/test_worker_claim_mysql.py`:
+MySQL integration/concurrency test checklist — `Backend/tests/test_worker_claim_mysql.py`:
 
 9. Scratch-DB safety gate via `mysql_test_support`, plus UTC session and `REPEATABLE-READ` assertions before concurrency tests.
 10. Two barrier-synchronised claimers on one queued job: exactly one success, one skip; final `attempts == 1` and one consistent lease token.
@@ -225,16 +229,17 @@ All MySQL tests remain opt-in through `CODEVANTA_TEST_MYSQL_URL` and the existin
 
 ## 12. Implementation boundaries
 
-The future claim implementation may create only these new files:
+The implemented claim slice uses these files:
 
-- `Backend/app/worker/claim.py` — claim service and helpers.
+- `Backend/app/worker/claim.py` — database-free claim-request validation (`ValidatedClaimRequest`, `validate_claim_request`).
+- `Backend/app/worker/claim_service.py` — CAS `claim_executable_jobs`, lease-token creation, and same-transaction `ClaimedJob` readback.
 - `Backend/tests/test_worker_claim.py` — SQLite unit tests.
 - `Backend/tests/test_worker_claim_mysql.py` — opt-in MySQL integration/concurrency tests.
 
-Do not modify `app/worker/discovery.py`, `app/worker/contracts.py`, `app/worker/errors.py`, `app/worker/registry.py`, models, migrations, config, existing tests, or this contract while implementing the claim service. Keep `contracts.py` free of runtime persistence imports, as enforced by `test_worker_architecture.py`; build `ClaimedJob` from scalar row values in `claim.py`.
+The claim implementation keeps `app/worker/discovery.py`, `app/worker/contracts.py`, `app/worker/errors.py`, `app/worker/registry.py`, models, migrations, and config unchanged, and keeps `contracts.py` free of runtime persistence imports, as enforced by `test_worker_architecture.py`; `ClaimedJob` is built from scalar row values in `claim_service.py`.
 
-No schema or migration changes are expected. The existing `lease_token`, `lease_expires_at`, `started_at`, `worker_heartbeat_at` columns, the `ix_jobs_status_available` index, and the `ck_jobs_kind_type_status` / `ck_jobs_attempt_budget` constraints are sufficient for CAS claiming. Legacy `locked_at`/`locked_by` are not to be repurposed.
+No schema or migration changes were required. The existing `lease_token`, `lease_expires_at`, `started_at`, `worker_heartbeat_at` columns, the `ix_jobs_status_available` index, and the `ck_jobs_kind_type_status` / `ck_jobs_attempt_budget` constraints are sufficient for CAS claiming. Legacy `locked_at`/`locked_by` are not repurposed.
 
 ## Recommendation
 
-Adopt the conditional-UPDATE CAS design described here as the approved claiming architecture. Keep discovery read-only and unchanged, keep the claim transaction short and caller-owned, reuse existing lifecycle constants/validators/contracts, and defer fencing, retry reset, reaping, dispatch, and worker-loop work to their own contract slices.
+Retain the conditional-UPDATE CAS design described here as the approved claiming architecture. Discovery stays read-only and unchanged, the claim transaction stays short and caller-owned, and existing lifecycle constants/validators/contracts are reused. Claiming, dispatch, worker-loop/shutdown, and lease fencing are implemented; heartbeat renewal and expired-lease reaper services exist but remain unwired into `WorkerRuntime`, and retry backoff and an automatic-retry field-reset helper remain separate future work.
