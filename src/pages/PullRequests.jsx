@@ -15,7 +15,6 @@ import {
     ArrowDownWideNarrow,
     FolderGit2,
     X,
-    CheckCircle2,
     GitCommitHorizontal,
 } from "lucide-react";
 
