@@ -321,10 +321,25 @@ export default function Repositories() {
     }, []);
 
     useEffect(() => {
-        if (selectedInstallation) {
-            loadRepositories(selectedInstallation);
-        }
-    }, [selectedInstallation, loadRepositories]);
+        if (!selectedInstallation) return;
+
+        const loadSelectedRepositories = async () => {
+            setLoadingRepositories(true);
+            setError("");
+
+            try {
+                const data = await getRepositories(selectedInstallation);
+                setRepositories(Array.isArray(data) ? data : []);
+            } catch (err) {
+                setRepositories([]);
+                setError(getErrorMessage(err));
+            } finally {
+                setLoadingRepositories(false);
+            }
+        };
+
+        loadSelectedRepositories();
+    }, [selectedInstallation]);
 
     // Synchronize repositories with GitHub.
     const handleSync = async () => {
