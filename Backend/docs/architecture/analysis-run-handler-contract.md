@@ -1,13 +1,13 @@
-# Analysis Run Handler Contract (Day 6; reconciled at HEAD `937b7aa`)
+# Analysis Run Handler Contract (Day 6; M1.1 source baseline `937b7aa`, current documentation HEAD `8e9a212`)
 
 ## Document status and evidence boundary
 
 - **Historical proposal (commit `59d5c2d`, verified source snapshot `7bdcaee`):** This contract was originally written as the Day 6 Microtask 1 design document, before an `analysis_run` handler existed. Its original "proposed" statements are superseded by the current-state statements below and are not presented as current verification.
-- **Current-state verification (HEAD `937b7aa`, read-only source inspection):** Every source reference below was verified against tracked files at `937b7aa docs(ci): scope branch protection evidence to snapshot`. Day 6 Microtasks 2-12 and the Day 8 ADR-008 `AnalysisRun` lifecycle are already implemented in tracked history. This reconciliation (Microtask 1.1) is documentation-only: it changes no production code, tests, migrations, or ADRs.
+- **Current-state verification (source baseline `937b7aa`, read-only source inspection):** Every source reference below was verified against tracked files at `937b7aa docs(ci): scope branch protection evidence to snapshot` during Microtask 1.1. Day 6 Microtasks 2-12 and the Day 8 ADR-008 `AnalysisRun` lifecycle are already implemented in tracked history. That reconciliation (Microtask 1.1, commit `3fddfc0`) was documentation-only: it changed no production code, tests, migrations, or ADRs. Subsequent commits `54cc577` (M1.2) and `8e9a212` (M1.3) are also documentation-only; `git diff` confirms no production code, tests, or migrations changed between `937b7aa` and the current documentation HEAD `8e9a212`. This M1.4 note re-checks `ADR-008:22` and the SAVEPOINT replay implementation at `8e9a212`; it does not claim a fresh full-source re-verification.
 - **Approved architectural decisions applied here:**
   1. Duplicate replay retains the **SAVEPOINT + caller-owned database session** architecture (`db.begin_nested()`, then `populate_existing=True` / locking read on the same session). No fresh-session requirement is asserted.
   2. **M3** repository ownership validation belongs to handler execution; **M4** active installation validation belongs to API enqueue. The handler does not duplicate M4 validation.
-- **Known documentation discrepancy (separate documentation follow-up required):** `Backend/docs/architecture/ADR-008-analysis-run-lifecycle.md:22` still states that conflict replay closes the failed session and reads the existing row in a fresh session. The verified implementation uses `db.begin_nested()` SAVEPOINT isolation and a read-only winner check on the same caller-owned session (`analysis_persistence_service.py:316-328,455-490`). ADR-008 was **not** modified by this microtask. This contract and ADR-008 are **not fully consistent** until that separate documentation follow-up is completed.
+- **Resolved documentation discrepancy (M1.2, commit `54cc577`):** `Backend/docs/architecture/ADR-008-analysis-run-lifecycle.md:22` previously described conflict replay as closing the failed session and reading the existing row in a fresh session; M1.2 corrected that line to the SAVEPOINT-based, caller-owned same-session replay architecture (`db.begin_nested()`, then `populate_existing=True` / `FOR UPDATE` on the same session), consistent with `analysis_persistence_service.py:316-328,455-490` and this contract (§12). This resolution is limited to the `ADR-008:22` replay-lifecycle discrepancy; it does not assert that unrelated architecture discrepancies have been exhaustively ruled out.
 - **Verification boundary:** Statements below are source-backed read-only inspection of tracked files. They do not assert CI results, test execution outcomes, or branch-protection enforcement.
 
 ## 1. Purpose and scope
@@ -23,7 +23,7 @@
 
 ## 2. Existing architecture and source references
 
-Verified current-state references (read-only inspection, HEAD `937b7aa`):
+Verified source references (read-only inspection at source baseline `937b7aa`; no source/test/migration changes through current documentation HEAD `8e9a212`):
 
 | Area | Verified source | Verified behavior |
 |---|---|---|
@@ -44,7 +44,7 @@ Verified current-state references (read-only inspection, HEAD `937b7aa`):
 | Analysis engine | `Backend/app/services/code_analysis_service.py:86-334` (`analyze` at `111-304`, `_persist_terminal` at `306-334`); `Backend/app/schemas/analysis.py:44-59,79-479` | `CodeAnalysisService.analyze(snapshot, request=AnalysisRequest())` regenerates understanding once via injected service (`122-124`), binds input, runs static/provider pipeline, builds `RepositoryAnalysisResult`; constructor defaults to `analysis_config_from_settings(settings)` and `NoopProvider()` (`89-109`); `_persist_terminal()` returns immediately when `persistence is None` (`313-314`). |
 | Persistence | `Backend/app/services/analysis_persistence_service.py:1-19,54-59,138-490` | Caller-transaction-owned terminal persistence: succeeded run + findings or failed run alone; queued-to-terminal transition; same-job replay with `populate_existing=True`/`FOR UPDATE` and SAVEPOINT conflict isolation; no running row; no DB write retries; finding validation/redaction; `AnalysisPersistenceError.code = "analysis_persistence_failed"`. |
 | Analysis schema/models/migration | `Backend/app/models/analysis_run.py:15-51`; `Backend/app/models/finding.py:15-45`; `Backend/migrations/versions/579644b2c13f_add_findings_and_fix_management_tables.py:24-43`; `Backend/migrations/versions/c9d0e1f2a3b4_add_analysis_run_job_id.py:1-49` | `analysis_runs` has nullable unique `job_id` (`uq_analysis_runs_job_id`, `utf8mb4_bin` on MySQL); legacy `job_id = NULL` rows remain valid; findings fingerprint index is non-unique. |
-| Lifecycle design context | `Backend/docs/architecture/ADR-008-analysis-run-lifecycle.md` (§§1-12); `Backend/app/services/analysis_run_enqueue_service.py` | Approved `queued -> succeeded` / `queued -> failed` lifecycle, legacy terminal insert preservation, no compensating failure write. **One stale statement remains at ADR-008:22 (see Document status).** |
+| Lifecycle design context | `Backend/docs/architecture/ADR-008-analysis-run-lifecycle.md` (§§1-12); `Backend/app/services/analysis_run_enqueue_service.py` | Approved `queued -> succeeded` / `queued -> failed` lifecycle, legacy terminal insert preservation, no compensating failure write. `ADR-008:22` was corrected in M1.2 (`54cc577`) to describe SAVEPOINT + same-session replay consistently with §12 (see Document status). |
 
 ## 3. AnalysisRunPayload input contract
 
@@ -149,7 +149,7 @@ Verified current-state references (read-only inspection, HEAD `937b7aa`):
 4. **No blind retry or duplication:** the conflict path is read-verify-return or safe failure; no insert is blindly retried and no duplicate findings are created. This covers runtime retry/replay/timeout and uncertain-commit retries for the same job. A different `job_id` may intentionally analyze the same repository commit independently.
 5. **Legacy/cold path:** when no pre-created `AnalysisRun` exists for `job_id`, the legacy terminal insert path (`_write_terminal`, `:304-345`) inserts one terminal row atomically, still protected by `uq_analysis_runs_job_id` and the SAVEPOINT replay path above.
 
-**Explicit architecture decision:** no fresh-session requirement exists in this contract. As noted in Document status, ADR-008:22 still contains the stale fresh-session wording and requires a separate documentation follow-up; this contract and ADR-008 are not fully consistent until that follow-up is completed.
+**Explicit architecture decision:** no fresh-session requirement exists in this contract. `ADR-008:22` was corrected in M1.2 (`54cc577`) to describe SAVEPOINT-based, caller-owned same-session replay; on this point this contract and ADR-008 are consistent (see Document status).
 
 ## 13. Transaction and session boundaries
 
@@ -223,7 +223,7 @@ The `analysis_run` handler must not:
 
 ## 19. Acceptance criteria for all 12 Day 6 microtasks
 
-### Required tests (verified module names at HEAD `937b7aa`)
+### Required tests (verified module names at source baseline `937b7aa`; no test files changed through `8e9a212`)
 
 Every module below was verified to exist in `Backend/tests/`. The table maps responsibilities to existing test modules; it does not assert test execution results.
 
@@ -245,10 +245,10 @@ Every module below was verified to exist in `Backend/tests/`. The table maps res
 - Historically delivered by commit `59d5c2d`: `Backend/docs/architecture/analysis-run-handler-contract.md` with sections 1-19; idempotency documented as proposed and assigned to Microtask 9; no production code/tests/migrations/other architecture docs changed.
 - Superseded for current-state accuracy by Microtask 1.1; M2-M12 and persistence/idempotency are implemented at `937b7aa`.
 
-### Microtask 1.1 — Reconcile contract with verified HEAD `937b7aa` (current, documentation-only)
+### Microtask 1.1 — Reconcile contract with verified source baseline `937b7aa` (historical, documentation-only)
 - Only `Backend/docs/architecture/analysis-run-handler-contract.md` changed; no production code, tests, migrations, or ADRs changed.
 - Verified registration/dispatch, SAVEPOINT + caller-owned replay, M3/M4 boundary, `handler_unavailable` vs `handler_error`, terminal `analysis_persistence_failed`, and the Required Tests table are documented.
-- Stale ADR-008:22 fresh-session wording is explicitly identified as a separate documentation follow-up; full contract/ADR consistency is not claimed.
+- The then-stale ADR-008:22 fresh-session wording was flagged as a separate documentation follow-up; that follow-up was completed in M1.2 (`54cc577`), and the ADR-008:22 replay-lifecycle statement now agrees with this contract.
 
 ### Microtask 2 — Validate AnalysisRunPayload
 - `validate_analysis_run_payload()` accepts only canonical `AnalysisRunPayload` (`repository_id`, `user_id`, `commit_sha`) and rejects invalid/missing/extra/non-canonical payload with safe terminal `analysis_invalid_payload`.
