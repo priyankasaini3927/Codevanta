@@ -828,32 +828,37 @@ function RecentActivity() {
 /* ---------- page ---------- */
 
 export default function Dashboard() {
+    const navigate = useNavigate();
+    const location = useLocation();
+
     const [searchQuery, setSearchQuery] = useState("");
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
     const [authStatus, setAuthStatus] = useState("loading");
     const [currentUser, setCurrentUser] = useState(null);
-    const [showGitHubConnected, setShowGitHubConnected] = useState(false);
+    const [showGitHubConnected, setShowGitHubConnected] = useState(
+        () =>
+            new URLSearchParams(location.search).get("github_app") === "connected"
+    );
 
-    const navigate = useNavigate();
-    const location = useLocation();
-
-    // Detect successful GitHub App installation and display confirmation.
+    // Remove the query parameter so the popup does not reappear on refresh.
     useEffect(() => {
-        const params = new URLSearchParams(location.search);
-
-        if (params.get("github_app") === "connected") {
-            setShowGitHubConnected(true);
-
-            // Remove the query parameter so the popup does not reappear on refresh.
+        if (
+            new URLSearchParams(location.search).get("github_app") === "connected"
+        ) {
             navigate("/dashboard", { replace: true });
-
-            const timer = setTimeout(() => {
-                setShowGitHubConnected(false);
-            }, 5000);
-
-            return () => clearTimeout(timer);
         }
     }, [location.search, navigate]);
+
+    // Automatically dismiss the GitHub connection notification after five seconds.
+    useEffect(() => {
+        if (!showGitHubConnected) return;
+
+        const timer = setTimeout(() => {
+            setShowGitHubConnected(false);
+        }, 5000);
+
+        return () => clearTimeout(timer);
+    }, [showGitHubConnected]);
 
     useEffect(() => {
         let isMounted = true;
