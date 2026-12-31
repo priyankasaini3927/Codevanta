@@ -374,34 +374,34 @@ function Issues() {
     const [activeFilter, setActiveFilter] = useState("All");
     const [selectedIssue, setSelectedIssue] = useState(null);
 
-    const fetchIssues = useCallback(async () => {
-        try {
-            const data = await fetchIssuesData();
-            setDashboard(data);
-        } catch (err) {
-            console.error("Issues API error:", err);
-            setError(getIssuesErrorMessage(err));
-        } finally {
+    const userFetchCallbacks = {
+        onSuccess: setDashboard,
+        onError: setError,
+        onSettled: () => {
             setLoading(false);
             setRefreshing(false);
+        },
+    };
+
+    const fetchIssues = useCallback(async ({ onSuccess, onError, onSettled }) => {
+        try {
+            const data = await fetchIssuesData();
+            onSuccess(data);
+        } catch (err) {
+            console.error("Issues API error:", err);
+            onError(getIssuesErrorMessage(err));
+        } finally {
+            onSettled();
         }
     }, []);
 
     useEffect(() => {
-        const loadInitialIssues = async () => {
-            try {
-                const data = await fetchIssuesData();
-                setDashboard(data);
-            } catch (err) {
-                console.error("Issues API error:", err);
-                setError(getIssuesErrorMessage(err));
-            } finally {
-                setLoading(false);
-            }
-        };
-
-        loadInitialIssues();
-    }, []);
+        fetchIssues({
+            onSuccess: setDashboard,
+            onError: setError,
+            onSettled: () => setLoading(false),
+        });
+    }, [fetchIssues]);
 
     const allIssues = useMemo(() => {
         if (!dashboard) return [];
@@ -529,7 +529,7 @@ function Issues() {
                             onClick={() => {
                                 setRefreshing(true);
                                 setError("");
-                                fetchIssues();
+                                fetchIssues(userFetchCallbacks);
                             }}
                             disabled={loading || refreshing}
                             className="flex items-center justify-center gap-2 rounded-xl border border-purple-500/30 bg-purple-500/10 px-4 py-3 text-purple-300 transition hover:bg-purple-500/20 disabled:cursor-not-allowed disabled:opacity-50"
@@ -554,7 +554,7 @@ function Issues() {
                                 onClick={() => {
                                     setLoading(true);
                                     setError("");
-                                    fetchIssues();
+                                    fetchIssues(userFetchCallbacks);
                                 }}
                                 className="text-sm font-semibold text-red-300 hover:text-white"
                             >
