@@ -1,5 +1,5 @@
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
     Search,
     FolderGit2,
@@ -260,6 +260,24 @@ export default function Repositories() {
     const [error, setError] = useState("");
     const [syncMessage, setSyncMessage] = useState("");
 
+    const repoRequestIdRef = useRef(0);
+    const selectedInstallationRef = useRef(selectedInstallation);
+    const isMountedRef = useRef(true);
+
+    useEffect(() => {
+        isMountedRef.current = true;
+
+        return () => {
+            isMountedRef.current = false;
+            repoRequestIdRef.current += 1;
+        };
+    }, []);
+
+    const nextRepositoryRequestId = useCallback(() => {
+        repoRequestIdRef.current += 1;
+        return repoRequestIdRef.current;
+    }, []);
+
     // Load connected GitHub installations.
     useEffect(() => {
         let cancelled = false;
@@ -277,9 +295,11 @@ export default function Repositories() {
                 setInstallations(installationList);
 
                 if (installationList.length > 0) {
-                    setSelectedInstallation(
-                        String(installationList[0].installation_id)
+                    const initialInstallationId = String(
+                        installationList[0].installation_id
                     );
+                    selectedInstallationRef.current = initialInstallationId;
+                    setSelectedInstallation(initialInstallationId);
                 }
             } catch (err) {
                 if (!cancelled) {
@@ -299,53 +319,125 @@ export default function Repositories() {
         };
     }, []);
 
-    // Load repositories whenever the selected installation changes.
-    const loadRepositories = useCallback(async (installationId) => {
+    // Shared repository fetch: data/validation/error mapping only; state updates come from caller callbacks.
+    const loadRepositories = useCallback(async ({
+        installationId,
+        requestId,
+        onStart,
+        onSuccess,
+        onError,
+        onSettled,
+    }) => {
+        const isCurrent = () =>
+            isMountedRef.current &&
+            repoRequestIdRef.current === requestId &&
+            selectedInstallationRef.current === installationId;
+
         if (!installationId) {
-            setRepositories([]);
+            if (isCurrent()) {
+                onSuccess([]);
+            }
             return;
         }
 
-        setLoadingRepositories(true);
-        setError("");
+        if (isCurrent()) {
+            onStart();
+        }
 
         try {
             const data = await getRepositories(installationId);
-            setRepositories(Array.isArray(data) ? data : []);
+            if (isCurrent()) {
+                onSuccess(Array.isArray(data) ? data : []);
+            }
         } catch (err) {
-            setRepositories([]);
-            setError(getErrorMessage(err));
+            if (isCurrent()) {
+                onError(getErrorMessage(err));
+            }
         } finally {
-            setLoadingRepositories(false);
+            if (isCurrent()) {
+                onSettled();
+            }
         }
     }, []);
 
+    const userRepositoryCallbacks = useMemo(
+        () => ({
+            onStart: () => {
+                setLoadingRepositories(true);
+                setError("");
+            },
+            onSuccess: (data) => setRepositories(data),
+            onError: (message) => {
+                setRepositories([]);
+                setError(message);
+            },
+            onSettled: () => setLoadingRepositories(false),
+        }),
+        []
+    );
+
     useEffect(() => {
-        if (selectedInstallation) {
-            loadRepositories(selectedInstallation);
-        }
-    }, [selectedInstallation, loadRepositories]);
+        if (!selectedInstallation) return;
+
+        const requestId = nextRepositoryRequestId();
+        loadRepositories({
+            installationId: selectedInstallation,
+            requestId,
+            ...userRepositoryCallbacks,
+        });
+
+        return () => {
+            if (repoRequestIdRef.current === requestId) {
+                repoRequestIdRef.current += 1;
+            }
+        };
+    }, [
+        selectedInstallation,
+        loadRepositories,
+        nextRepositoryRequestId,
+        userRepositoryCallbacks,
+    ]);
 
     // Synchronize repositories with GitHub.
     const handleSync = async () => {
         if (!selectedInstallation || syncing) return;
 
+        const syncInstallationId = selectedInstallation;
         setSyncing(true);
         setError("");
         setSyncMessage("");
 
         try {
-            const summary = await syncRepositories(selectedInstallation);
+            const summary = await syncRepositories(syncInstallationId);
+
+            if (
+                !isMountedRef.current ||
+                selectedInstallationRef.current !== syncInstallationId
+            ) {
+                return;
+            }
 
             setSyncMessage(
                 `Sync complete! Fetched: ${summary.fetched}, Created: ${summary.created}, Updated: ${summary.updated}, Deactivated: ${summary.deactivated}.`
             );
 
-            await loadRepositories(selectedInstallation);
+            const requestId = nextRepositoryRequestId();
+            await loadRepositories({
+                installationId: syncInstallationId,
+                requestId,
+                ...userRepositoryCallbacks,
+            });
         } catch (err) {
-            setError(getErrorMessage(err));
+            if (
+                isMountedRef.current &&
+                selectedInstallationRef.current === syncInstallationId
+            ) {
+                setError(getErrorMessage(err));
+            }
         } finally {
-            setSyncing(false);
+            if (isMountedRef.current) {
+                setSyncing(false);
+            }
         }
     };
 
@@ -433,6 +525,7 @@ export default function Repositories() {
                         <select
                             value={selectedInstallation}
                             onChange={(e) => {
+                                selectedInstallationRef.current = e.target.value;
                                 setSelectedInstallation(e.target.value);
                                 setSyncMessage("");
                                 setSelectedRepo(null);
@@ -555,7 +648,12 @@ export default function Repositories() {
                             onClick={() => {
                                 setError("");
                                 if (selectedInstallation) {
-                                    loadRepositories(selectedInstallation);
+                                    const requestId = nextRepositoryRequestId();
+                                    loadRepositories({
+                                        installationId: selectedInstallation,
+                                        requestId,
+                                        ...userRepositoryCallbacks,
+                                    });
                                 }
                             }}
                             className="text-sm font-semibold text-rose-200 hover:text-white"

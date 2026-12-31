@@ -16,8 +16,6 @@ import {
     Clock,
     GitBranch,
     RefreshCw,
-    Play,
-    X,
     Info,
     Bug,
     ShieldCheck,
