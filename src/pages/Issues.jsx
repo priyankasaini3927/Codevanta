@@ -347,6 +347,24 @@ function IssueDetails({ issue, onClose }) {
     );
 }
 
+const fetchIssuesData = async () => {
+    const response = await api.get("/issues");
+
+    if (!response.data?.success) {
+        throw new Error(
+            response.data?.error?.message ||
+            "Unable to retrieve issues."
+        );
+    }
+
+    return response.data.data;
+};
+
+const getIssuesErrorMessage = (err) =>
+    err.response?.data?.error?.message ||
+    err.message ||
+    "Unable to load issues. Please try again.";
+
 function Issues() {
     const [dashboard, setDashboard] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -356,34 +374,13 @@ function Issues() {
     const [activeFilter, setActiveFilter] = useState("All");
     const [selectedIssue, setSelectedIssue] = useState(null);
 
-    const fetchIssues = useCallback(async (isRefresh = false) => {
+    const fetchIssues = useCallback(async () => {
         try {
-            if (isRefresh) {
-                setRefreshing(true);
-            } else {
-                setLoading(true);
-            }
-
-            setError("");
-
-            const response = await api.get("/issues");
-
-            if (!response.data?.success) {
-                throw new Error(
-                    response.data?.error?.message ||
-                    "Unable to retrieve issues."
-                );
-            }
-
-            setDashboard(response.data.data);
+            const data = await fetchIssuesData();
+            setDashboard(data);
         } catch (err) {
             console.error("Issues API error:", err);
-
-            setError(
-                err.response?.data?.error?.message ||
-                err.message ||
-                "Unable to load issues. Please try again."
-            );
+            setError(getIssuesErrorMessage(err));
         } finally {
             setLoading(false);
             setRefreshing(false);
@@ -391,8 +388,20 @@ function Issues() {
     }, []);
 
     useEffect(() => {
-        fetchIssues();
-    }, [fetchIssues]);
+        const loadInitialIssues = async () => {
+            try {
+                const data = await fetchIssuesData();
+                setDashboard(data);
+            } catch (err) {
+                console.error("Issues API error:", err);
+                setError(getIssuesErrorMessage(err));
+            } finally {
+                setLoading(false);
+            }
+        };
+
+        loadInitialIssues();
+    }, []);
 
     const allIssues = useMemo(() => {
         if (!dashboard) return [];
@@ -517,7 +526,11 @@ function Issues() {
                         </div>
 
                         <button
-                            onClick={() => fetchIssues(true)}
+                            onClick={() => {
+                                setRefreshing(true);
+                                setError("");
+                                fetchIssues();
+                            }}
                             disabled={loading || refreshing}
                             className="flex items-center justify-center gap-2 rounded-xl border border-purple-500/30 bg-purple-500/10 px-4 py-3 text-purple-300 transition hover:bg-purple-500/20 disabled:cursor-not-allowed disabled:opacity-50"
                         >
@@ -538,7 +551,11 @@ function Issues() {
                             </div>
 
                             <button
-                                onClick={() => fetchIssues()}
+                                onClick={() => {
+                                    setLoading(true);
+                                    setError("");
+                                    fetchIssues();
+                                }}
                                 className="text-sm font-semibold text-red-300 hover:text-white"
                             >
                                 Try again
