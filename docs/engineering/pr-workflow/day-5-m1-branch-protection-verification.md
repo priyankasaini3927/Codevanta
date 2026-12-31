@@ -21,11 +21,11 @@ Provide a precise, repeatable procedure to empirically verify that the active Gi
 
 ## 2. Ruleset configuration being tested
 
-**Target:** `main` (default branch) **[VERIFIED]** — PR #3 targets `main`. **Ruleset:** `Protect main` — configuration **[OWNER-VERIFIED]** active; configuration observations and empirical enforcement are recorded separately below.
+**Target:** `main` (default branch) — ruleset configuration **[OWNER-VERIFIED]** (the repository owner confirmed that the active `Protect main` ruleset targets `main`); PR #3 independently confirms that the test PR targets `main` **[VERIFIED]**. **Ruleset:** `Protect main` — configuration **[OWNER-VERIFIED]** active; configuration observations and empirical enforcement are recorded separately below.
 
 | # | Rule | Expected enforcement | Result |
 |---|---|---|---|
-| 1 | Target branch | `main` | **[VERIFIED]** — PR #3 targets `main` |
+| 1 | Target branch | `main` | **[OWNER-VERIFIED]** — the repository owner confirmed that the active `Protect main` ruleset targets `main`; PR #3 independently confirms that the test PR targets `main` **[VERIFIED]** |
 | 2 | Pull request required | Changes to `main` must arrive through a pull request | **[PARTIALLY VERIFIED]** — PR #3 was used, but using a PR alone does not empirically prove GitHub enforces the PR requirement; configuration **[OWNER-VERIFIED]** |
 | 3 | One approving review | Merge blocked until at least 1 approving review | **[VERIFIED]** — GitHub blocked merging on PR #3 when an approving review was missing |
 | 4 | Dismiss stale approvals | Approvals dismissed on new reviewable pushes | **[NOT VERIFIED]** — outside current verification scope; configuration **[OWNER-VERIFIED]** only |
@@ -101,18 +101,22 @@ Steps 1–3 have been partially executed, and the observations are recorded in �
 
 ## 6. Git safety state
 
-### Historical baseline (original pre-creation state — not current)
+### Initial baseline (historical pre-PR baseline — not current)
 
-- Baseline branch `test/branch-protection`; HEAD `ca1d5008d0f2ce181dbd2945aadce9b67893a2a8`; tracked working tree clean before this document was created.
-- Only `docs/engineering/pr-workflow/day-5-m1-branch-protection-verification.md` is added (untracked, not staged or committed). All 10 pre-existing untracked review artifacts (`Backend/full-test-results.txt`, `full-test-results.txt`, `m10-diff.txt`, `m5-source-review.txt`, `m9-api-diff.txt`, `m9-schema-diff.txt`, `p4-contract-review.txt`, `staged-review.patch`, `tmp-trace.txt`, `unstaged-review.patch`) remain untouched.
-- No existing file was modified; nothing staged, committed, pushed, stashed, reset, checked out, or cleaned; no PR created or closed; no GitHub setting or ruleset changed.
+- Baseline branch `test/branch-protection`; HEAD `ca1d5008d0f2ce181dbd2945aadce9b67893a2a8` (`ca1d500 Merge pull request #2 from priyankasaini3927/ci/pr-workflows`); local tracking `## test/branch-protection...origin/main`; tracked working tree clean before this document was created.
+- Only `docs/engineering/pr-workflow/day-5-m1-branch-protection-verification.md` was added (untracked, not staged or committed at that time). All 10 pre-existing untracked review artifacts (`Backend/full-test-results.txt`, `full-test-results.txt`, `m10-diff.txt`, `m5-source-review.txt`, `m9-api-diff.txt`, `m9-schema-diff.txt`, `p4-contract-review.txt`, `staged-review.patch`, `tmp-trace.txt`, `unstaged-review.patch`) were preserved.
+- At that historical baseline, no existing file was modified; nothing staged, committed, pushed, stashed, reset, checked out, or cleaned; no PR created or closed; no GitHub setting or ruleset changed.
 
-### Current state (fresh read-only preflight for this microtask)
+### Current PR state (fresh read-only inspection at `d60fa0f905ef56e03d56214aeb47e8193fa377bd`)
 
-- **Current branch:** `test/branch-protection`.
-- **Actual current HEAD SHA:** `f745e5d904f8c3993a6e25bd149682805dca78ac`.
-- **Latest commit subject:** `docs(ci): clarify partial branch protection verification`.
-- **Upstream tracking and synchronization:** upstream `origin/test/branch-protection`; `git rev-list --left-right --count HEAD...@{upstream}` = `0 0` (local HEAD and upstream are synchronized). `git ls-remote --heads origin` shows `refs/heads/test/branch-protection` = `f745e5d904f8c3993a6e25bd149682805dca78ac`, `refs/heads/main` = `ca1d5008d0f2ce181dbd2945aadce9b67893a2a8`, and `refs/heads/ci/pr-workflows` = `ff40fbf6147fd2a0dd09d77234d32041f516b4d3`.
-- **Actual tracked working-tree state at preflight:** clean (`git diff --stat` and `git diff --cached --stat` empty; `git status --short --branch` listed only the 10 untracked artifacts). After this documentation-only edit, the sole tracked change is the unstaged, uncommitted, unpushed modification to `docs/engineering/pr-workflow/day-5-m1-branch-protection-verification.md`.
+- **Current branch:** `test/branch-protection`; **upstream:** `origin/test/branch-protection` (`git branch -vv`).
+- **Actual current HEAD SHA:** `d60fa0f905ef56e03d56214aeb47e8193fa377bd` (`docs(ci): align branch protection verification results`), identical to the latest known pushed PR HEAD; `git merge-base --is-ancestor d60fa0f905ef56e03d56214aeb47e8193fa377bd HEAD` succeeded. `git ls-remote --heads origin` shows `refs/heads/test/branch-protection` = `d60fa0f905ef56e03d56214aeb47e8193fa377bd`, `refs/heads/main` = `ca1d5008d0f2ce181dbd2945aadce9b67893a2a8`, and `refs/heads/ci/pr-workflows` = `ff40fbf6147fd2a0dd09d77234d32041f516b4d3`.
+- **Upstream synchronization:** `git rev-list --left-right --count HEAD...@{upstream}` = `0 0` — local branch and `origin/test/branch-protection` are synchronized; no separate pre-existing local edit was present at preflight.
+- **Actual tracked working-tree state at preflight:** clean (`git diff --stat` and `git diff --cached --stat` empty). `git status --short --branch` and `git status --porcelain=v1` listed only the 10 untracked review artifacts below; no tracked file was modified or staged.
+- **Pushed PR documentation:** `docs/engineering/pr-workflow/day-5-m1-branch-protection-verification.md` at `d60fa0f905ef56e03d56214aeb47e8193fa377bd` is the pushed PR #3 documentation, not a pending local edit in the preflight snapshot.
 - **10 pre-existing untracked review artifacts — preserved and untouched:** `Backend/full-test-results.txt`, `full-test-results.txt`, `m10-diff.txt`, `m5-source-review.txt`, `m9-api-diff.txt`, `m9-schema-diff.txt`, `p4-contract-review.txt`, `staged-review.patch`, `tmp-trace.txt`, `unstaged-review.patch`.
-- **Current PR #3 state:** open and unmerged, per the PR #3 evidence recorded in §4 ("PR #3 is open against `main`", "PR #3 is still open", and GitHub blocked merging because an approving review was missing). No merge, closure, branch deletion, force push, bypass experiment, or GitHub ruleset/repository-setting change was performed in this microtask.
+- **Current PR #3 state:** open and unmerged, supported by the PR #3 evidence recorded in §4 ("PR #3 is open against `main`", "PR #3 is still open", and GitHub blocked merging because an approving review was missing). PR #3 has not been merged into `main`; no merge, closure, branch deletion, force push, bypass experiment, or GitHub ruleset/repository-setting change was performed.
+
+### Pending local edit from this microtask (distinct from the pushed PR #3 state)
+
+- The §2 Rule 1 and §6 clarification edits in this microtask exist only as an unstaged, uncommitted, unpushed working-tree modification to `docs/engineering/pr-workflow/day-5-m1-branch-protection-verification.md` on top of `d60fa0f905ef56e03d56214aeb47e8193fa377bd`, awaiting owner review. They are not part of the pushed PR #3 commit.
