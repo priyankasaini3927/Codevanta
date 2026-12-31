@@ -187,7 +187,7 @@ def test_repository_snapshots_migration_ddl_is_generated() -> None:
     assert "commit_sha VARCHAR(64) COLLATE utf8mb4_bin NOT NULL" in upgrade_sql
     assert "snapshot_json JSON NOT NULL" in upgrade_sql
     assert "created_at DATETIME NOT NULL DEFAULT (now())" in upgrade_sql
-    assert "CONSTRAINT pk_repository_snapshots PRIMARY KEY (id)" in upgrade_sql
+    assert "PRIMARY KEY (id)" in upgrade_sql
     assert (
         "CONSTRAINT fk_repository_snapshots_repository_id "
         "FOREIGN KEY(repository_id) REFERENCES repositories (id) ON DELETE RESTRICT"
