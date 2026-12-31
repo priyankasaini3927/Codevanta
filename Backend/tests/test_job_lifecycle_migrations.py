@@ -38,6 +38,7 @@ EXPAND = "c1f2a3b4d5e6"  # add job lifecycle foundation fields
 CONTRACT = "d2e3f4a5b6c7"  # drop job_kind temporary default
 ATTEMPT_CHECK = "e5f6a7b8c9d0"  # add job attempt-budget CHECK
 COLLATION = "f6a7b8c9d0e1"  # binary collation for keys/state columns
+SNAPSHOTS_INITIAL = "9c432d0069fc"  # initial immutable repository snapshots
 SNAPSHOTS = "a7b8c9d0e1f2"  # durable repository snapshots
 ANALYSIS_JOB_ID = "c9d0e1f2a3b4"  # nullable unique analysis_runs.job_id
 HEAD = ANALYSIS_JOB_ID
@@ -72,6 +73,7 @@ def test_migration_history_remains_linear() -> None:
     contract = script.get_revision(CONTRACT)
     attempt_check = script.get_revision(ATTEMPT_CHECK)
     collation = script.get_revision(COLLATION)
+    snapshots_initial = script.get_revision(SNAPSHOTS_INITIAL)
     snapshots = script.get_revision(SNAPSHOTS)
     analysis_job_id = script.get_revision(ANALYSIS_JOB_ID)
     assert all(
@@ -81,6 +83,7 @@ def test_migration_history_remains_linear() -> None:
             contract,
             attempt_check,
             collation,
+            snapshots_initial,
             snapshots,
             analysis_job_id,
         )
@@ -89,13 +92,15 @@ def test_migration_history_remains_linear() -> None:
     assert contract.down_revision == EXPAND
     assert attempt_check.down_revision == CONTRACT
     assert collation.down_revision == ATTEMPT_CHECK
-    assert snapshots.down_revision == COLLATION
+    assert snapshots_initial.down_revision == COLLATION
+    assert snapshots.down_revision == SNAPSHOTS_INITIAL
     assert analysis_job_id.down_revision == SNAPSHOTS
     # Single-parent chain: no merge/branch revisions were introduced.
     assert isinstance(expand.down_revision, str)
     assert isinstance(contract.down_revision, str)
     assert isinstance(attempt_check.down_revision, str)
     assert isinstance(collation.down_revision, str)
+    assert isinstance(snapshots_initial.down_revision, str)
     assert isinstance(snapshots.down_revision, str)
     assert isinstance(analysis_job_id.down_revision, str)
 
