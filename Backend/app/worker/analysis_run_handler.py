@@ -23,6 +23,7 @@ from typing import get_args
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
+from app.core.analysis_config import AnalysisConfig, analysis_config_from_settings
 from app.schemas.analysis import (
     AnalysisIssue,
     AnalysisIssueCode,
@@ -227,6 +228,7 @@ def execute_analysis_run_engine(
     snapshot: RepositoryCodeSnapshot,
     understanding_service: CodeUnderstandingService | None = None,
     analysis_service: CodeAnalysisService | None = None,
+    config: AnalysisConfig | None = None,
 ) -> RepositoryAnalysisResult:
     """Run the existing Day 7 analysis engine for one loaded snapshot.
 
@@ -236,7 +238,10 @@ def execute_analysis_run_engine(
     the M6 ``CodeUnderstandingService`` instance and passes that exact object
     into ``CodeAnalysisService(understanding_service=..., persistence=None)``;
     understanding executes exactly once inside ``CodeAnalysisService.analyze()``
-    and is never called directly by the handler.
+    and is never called directly by the handler. An optional validated
+    ``config`` is forwarded to ``CodeAnalysisService`` only when supplied, so
+    the worker's runtime settings can drive provider selection without changing
+    the default constructor-kwargs shape.
 
     An injected ``analysis_service`` is used as supplied, without replacement or
     mutation, so tests can supply controlled engine instances. The exact
@@ -252,10 +257,17 @@ def execute_analysis_run_engine(
         selected_understanding = resolve_analysis_understanding_service(
             understanding_service=understanding_service
         )
-        analysis_service = CodeAnalysisService(
-            understanding_service=selected_understanding,
-            persistence=None,
-        )
+        if config is not None:
+            analysis_service = CodeAnalysisService(
+                config=config,
+                understanding_service=selected_understanding,
+                persistence=None,
+            )
+        else:
+            analysis_service = CodeAnalysisService(
+                understanding_service=selected_understanding,
+                persistence=None,
+            )
     return analysis_service.analyze(snapshot, request=AnalysisRequest())
 
 
@@ -553,6 +565,7 @@ class AnalysisRunHandler:
                 snapshot=snapshot,
                 understanding_service=self._understanding_service,
                 analysis_service=self._analysis_service,
+                config=analysis_config_from_settings(context.settings),
             )
         except AnalysisExecutionError as exc:
             handle_analysis_failure(
