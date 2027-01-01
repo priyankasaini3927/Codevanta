@@ -110,7 +110,7 @@ def test_unsupported_provider_names_rejected() -> None:
 
 @pytest.mark.parametrize("value", [0, -1, -10, True, False, "abc", 1.5])
 def test_invalid_provider_timeout_rejected(value: object) -> None:
-    with pytest.raises((ValidationError, ValueError)):
+    with pytest.raises((ValidationError, ValueError, TypeError)):
         _settings(ANALYSIS_PROVIDER_TIMEOUT_SECONDS=value)
     with pytest.raises((ValueError, TypeError)):
         AIProviderConfig(timeout_seconds=value)  # type: ignore[arg-type]

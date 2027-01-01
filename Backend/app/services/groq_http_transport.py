@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 import httpx
 from pydantic import SecretStr
 
-from app.core.analysis_config import AIProviderConfig, GROQ_API_BASE_URL
+from app.core.analysis_config import GROQ_API_BASE_URL, AIProviderConfig
 from app.core.logging import get_logger
 from app.services.ai_provider import AIProviderError
 
@@ -48,7 +49,7 @@ class GroqHttpTransport:
         if config.provider_name != "groq":
             raise ValueError("Groq transport requires the groq provider")
         if not isinstance(config.groq_api_key, SecretStr):
-            raise ValueError("Groq transport requires a SecretStr API key")
+            raise TypeError("Groq transport requires a SecretStr API key")
         if config.timeout_seconds <= 0:
             raise ValueError("Groq transport requires a positive timeout")
 
@@ -76,12 +77,17 @@ class GroqHttpTransport:
             self._client.close()
             self._closed = True
 
-    def __enter__(self) -> GroqHttpTransport:
+    def __enter__(self) -> Self:
         if self._closed:
             raise RuntimeError("Groq HTTP transport is closed")
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()
 
     def __repr__(self) -> str:
@@ -93,7 +99,7 @@ class GroqHttpTransport:
     @staticmethod
     def _validate_json_payload(payload: object) -> None:
         if not isinstance(payload, Mapping):
-            raise ValueError("chat completion payload must be a JSON object")
+            raise TypeError("chat completion payload must be a JSON object")
         try:
             json.dumps(payload, allow_nan=False)
         except (TypeError, ValueError):

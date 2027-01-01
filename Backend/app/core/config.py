@@ -112,7 +112,7 @@ class Settings(BaseSettings):
         field_name = info.field_name
 
         if isinstance(value, bool):
-            raise ValueError(f"{field_name} must be an integer")
+            raise TypeError(f"{field_name} must be an integer")
 
         if isinstance(value, str):
             stripped = value.strip()

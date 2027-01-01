@@ -11,9 +11,9 @@ import pytest
 from pydantic import SecretStr
 
 from app.core.analysis_config import (
-    AIProviderConfig,
     DEFAULT_GROQ_MODEL,
     GROQ_API_BASE_URL,
+    AIProviderConfig,
 )
 from app.services.ai_provider import AIProviderError
 from app.services.groq_http_transport import (
@@ -176,18 +176,20 @@ def test_invalid_credentials_rejected_before_client_creation_or_request() -> Non
         object.__setattr__(config, "groq_api_key", key)
         return config
 
-    invalid_configs = [
+    invalid_value_configs = [
         AIProviderConfig(provider_name="noop", groq_api_key=SecretStr(FAKE_API_KEY)),
-        bypass_key_validation(None),
         bypass_key_validation(SecretStr("")),
         bypass_key_validation(SecretStr("  \t ")),
         bypass_key_validation(SecretStr("bad\nkey")),
-        bypass_key_validation(FAKE_API_KEY),
     ]
 
-    for config in invalid_configs:
+    for config in invalid_value_configs:
         with pytest.raises(ValueError, match="Groq transport"):
             GroqHttpTransport(config, factory)
+
+    for bad_key in (None, FAKE_API_KEY):
+        with pytest.raises(TypeError, match="SecretStr API key"):
+            GroqHttpTransport(bypass_key_validation(bad_key), factory)
 
     with pytest.raises(TypeError, match="AIProviderConfig"):
         GroqHttpTransport("invalid", factory)  # type: ignore[arg-type]
@@ -223,9 +225,8 @@ def test_client_closure_and_context_manager_lifecycle() -> None:
     assert clients[0].is_closed is True
     with pytest.raises(RuntimeError, match="closed"):
         transport.post_chat_completion({"model": DEFAULT_GROQ_MODEL})
-    with pytest.raises(RuntimeError, match="closed"):
-        with transport:
-            pass
+    with pytest.raises(RuntimeError, match="closed"), transport:
+        pass
 
     calls_before = len(requests)
     with GroqHttpTransport(make_config(), make_factory(handler, clients)) as managed:
@@ -244,13 +245,14 @@ def test_invalid_payload_rejected_before_sending() -> None:
         return httpx.Response(200, text="{}")
 
     with GroqHttpTransport(make_config(), make_factory(handler)) as transport:
+        with pytest.raises(TypeError, match="JSON object"):
+            transport.post_chat_completion(["not", "an", "object"])  # type: ignore[arg-type]
         for bad_payload in (
-            ["not", "an", "object"],
             {"model": object()},
             {"temperature": float("nan")},
         ):
-            with pytest.raises(ValueError, match="JSON"):
-                transport.post_chat_completion(bad_payload)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="JSON-compatible"):
+                transport.post_chat_completion(bad_payload)
 
     assert requests == []
 
@@ -268,16 +270,20 @@ def test_api_key_never_exposed_in_representations_or_error_messages() -> None:
     assert "<redacted>" in repr(make_config())
     transport.close()
 
-    with GroqHttpTransport(make_config(), make_factory(connection_error)) as failing:
-        with pytest.raises(AIProviderError) as exc_info:
-            failing.post_chat_completion({"model": DEFAULT_GROQ_MODEL})
+    with (
+        GroqHttpTransport(make_config(), make_factory(connection_error)) as failing,
+        pytest.raises(AIProviderError) as exc_info,
+    ):
+        failing.post_chat_completion({"model": DEFAULT_GROQ_MODEL})
 
     assert FAKE_API_KEY not in str(exc_info.value)
     assert exc_info.value.__cause__ is None
 
-    with GroqHttpTransport(make_config(), make_factory(capture)) as transport:
-        with pytest.raises(ValueError, match="JSON-compatible") as payload_exc:
-            transport.post_chat_completion({"key": FAKE_API_KEY, "bad": object()})
+    with (
+        GroqHttpTransport(make_config(), make_factory(capture)) as transport,
+        pytest.raises(ValueError, match="JSON-compatible") as payload_exc,
+    ):
+        transport.post_chat_completion({"key": FAKE_API_KEY, "bad": object()})
 
     assert FAKE_API_KEY not in str(payload_exc.value)
     assert payload_exc.value.__cause__ is None

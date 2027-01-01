@@ -227,11 +227,11 @@ __all__ = [
     "APPROVED_PROVIDER",
     "APPROVED_PROVIDERS",
     "APPROVED_RUFF_SELECT",
+    "DEFAULT_GROQ_MODEL",
+    "GROQ_API_BASE_URL",
     "AIProviderConfig",
     "AnalysisConfig",
     "AnalysisLimits",
-    "DEFAULT_GROQ_MODEL",
-    "GROQ_API_BASE_URL",
     "StaticToolConfig",
     "analysis_config_from_settings",
 ]
