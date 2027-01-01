@@ -7,18 +7,25 @@ synchronization** contract for the `repo_snapshot_sync` executable job type.
 It originated as a **Microtask 1 (M1) documentation and current-contract
 conformance artifact only**, defining interfaces, boundaries, and tests without
 implementing future behavior. The P4 persistence subset of its §8–§9 decisions
-has since been **authorized and implemented**; M5 handler orchestration has
-since been **authorized and implemented** as well, while all later microtasks
-remain unimplemented.
+has since been **authorized and implemented**. P2 (default-branch/refname
+resolution) and P3 (retrieval-context separation and the DB-free retrieval path)
+are implemented. M5 `RepoSnapshotSyncHandler` orchestration is implemented, and
+the default worker registry/bootstrap registers the handler
+(`app/worker/bootstrap.py`). This does **not** mean an end-to-end
+user-accessible or production-ready repo-snapshot-sync feature is complete.
 
-Explicitly out of scope:
+Explicitly out of scope / remaining gap:
 
 - `RepositoryService.sync_repositories()` installation-wide catalog
   synchronization. M6 ("integrate existing repository sync service") is
   interpreted under approved Option A as integrating the existing
   **single-repository** code retrieval service
   `RepositoryCodeService.retrieve_repository_code`
-  (`Backend/app/services/repository_code_service.py:208-333`).
+  (`Backend/app/services/repository_code_service.py:208-333`). This remains a
+  separate operation and is **not** a `repo_snapshot_sync` job producer.
+- No dedicated `repo_snapshot_sync` API producer/endpoint was found. The
+  existing installation-wide repository catalog sync endpoint is not a
+  snapshot-sync job producer.
 - Any Day 6–12 work (`analysis_run` handler, findings/analysis APIs, retry
   redesign, recovery redesign, or observability work). `analysis_run` is
   referenced only where its payload schema inherits `RepoSnapshotSyncPayload`.
@@ -30,14 +37,18 @@ read-transaction split) are implemented. P4 implementation (durable
 `repository_snapshots` model, linear Alembic migration, and narrow
 `save_if_absent`/`get` store) is now **authorized and implemented**, including
 the intentional MySQL `repository_id` collation exception documented in §8.4.
-M5 is now implemented; later microtasks remain unimplemented and require their
-own separate authorization.
+M5 handler orchestration and default registry/bootstrap integration are now
+implemented (separately from the P4 persistence delivery boundary below). Later
+microtask work not covered by this status requires its own authorization.
 
-**P4 scope exclusion:** P4 delivers persistence schema, migration, store, and
-narrow size/serialization rules only. P4 **excludes** M5 handler orchestration
-and `HandlerRegistry` integration (`app/worker/registry.py`), as well as any
-`jobs` row writes, GitHub HTTP, or installation-wide
-`RepositoryService.sync_repositories()`.
+**P4 scope boundary (historical delivery boundary):** P4 delivered the
+snapshot-persistence responsibility: persistence schema, migration, store, and
+narrow size/serialization rules. P4 **excluded** M5 handler orchestration and
+`HandlerRegistry`/bootstrap integration (`app/worker/registry.py`,
+`app/worker/bootstrap.py`), as well as any `jobs` row writes, GitHub HTTP, or
+installation-wide `RepositoryService.sync_repositories()`. M5 orchestration and
+default registry/bootstrap integration were implemented separately afterward;
+their historical exclusion from P4 does not mean they remain unimplemented.
 
 M1 itself created no model, migration, handler, payload schema change, ref
 validator, retrieval refactor, or handler registration; the P4 persistence
@@ -514,21 +525,30 @@ not a composite primary key:
   exception above; canonical lowercase UUID validation keeps repository
   identity exact for every valid ID.
 
-A **single linear Alembic migration** from head `f6a7b8c9d0e1`
-(`down_revision = "f6a7b8c9d0e1"`) creates the table with `utf8mb4_bin` on
+The P4 snapshot migration `9c432d0069fc_add_immutable_repository_snapshots.py`
+(`down_revision = "f6a7b8c9d0e1"`) creates the initial `repository_snapshots`
+table. Follow-up migration `a7b8c9d0e1f2_add_repository_snapshots.py`
+(`down_revision = "9c432d0069fc"`) hardens that schema to the current P4 shape.
+Together these migrations implement the snapshot schema with `utf8mb4_bin` on
 `commit_sha`, `repository_id` inheriting the database default in offline SQL
 and using the parent's introspected collation on live MySQL, and **portable
 length checks** (e.g.
 `LENGTH(repository_id) = 36`, `LENGTH(commit_sha) IN (40, 64)` in
 `CheckConstraint`s that work on both MySQL and SQLite; SQLite has no
-`CHAR_LENGTH`). The model must be imported in
-`Backend/app/models/__init__.py` so `Backend/migrations/env.py:3,16` sees it in
-`Base.metadata`. `Backend/tests/test_job_lifecycle_migrations.py:35-40,64-79`
-must update `HEAD` and the linear-chain assertions; offline DDL checks and
-opt-in `CODEVANTA_TEST_MYSQL_URL` scratch-DB tests cover binary `commit_sha`
+`CHAR_LENGTH`). `f6a7b8c9d0e1` is the parent revision of the initial snapshot
+migration, not the current file-based Alembic head. The current file-based
+Alembic head is `c9d0e1f2a3b4` (`Backend/migrations/versions/` inspection,
+file-based migration history only); the deployed database revision has not been
+verified.
+
+The model must be imported in `Backend/app/models/__init__.py` so
+`Backend/migrations/env.py:3,16` sees it in `Base.metadata`.
+`Backend/tests/test_job_lifecycle_migrations.py:35-40,64-79` must update `HEAD`
+and the linear-chain assertions; offline DDL checks and opt-in
+`CODEVANTA_TEST_MYSQL_URL` scratch-DB tests cover binary `commit_sha`
 uniqueness, parent-compatible `repository_id` collation, portable length
 checks, strict JSON round-trip, size limits, and UTC timestamps (§10). No
-`jobs` columns are added or altered by this migration, and no existing
+`jobs` columns are added or altered by these migrations, and no existing
 `repositories` or dependent table is altered.
 
 ### 8.5 Store contract and transaction/error semantics
@@ -584,15 +604,23 @@ back that unit alone and the session is closed. Error classification (§9):
   (`app/worker/logging.py:31-42,190-221,310-327`), and P4 code must never log
   `str(exc)`, SQL errors, or snapshot payloads.
 
-### 8.6 P4 scope exclusion
+### 8.6 P4 scope boundary (historical)
 
-P4 delivers only the model, linear migration, narrow `save_if_absent`/`get`
+P4 delivered only the model, linear snapshot-schema migrations
+(`9c432d0069fc`, hardened by `a7b8c9d0e1f2`), narrow `save_if_absent`/`get`
 store, `RepositorySnapshotPersistenceLimits`, serialization/size helpers, and
-P4 migration/MySQL tests. It **excludes** M5 handler orchestration and
-`HandlerRegistry` integration, plus any GitHub HTTP calls, M3/M4/P2/P3
-implementation edits, producer `request_id` generation, `jobs` row writes,
-installation-wide `RepositoryService.sync_repositories()`, and changes to
-`AnalysisLimits` or `RepositoryFileFilterConfig` defaults (§1).
+P4 migration/store/MySQL test evidence. As a P4 delivery boundary, P4
+**excluded** M5 handler orchestration and `HandlerRegistry`/bootstrap
+integration, plus any GitHub HTTP calls, M3/M4/P2/P3 implementation edits,
+producer `request_id` generation, `jobs` row writes, installation-wide
+`RepositoryService.sync_repositories()`, and changes to `AnalysisLimits` or
+`RepositoryFileFilterConfig` defaults.
+
+M5 handler orchestration and default registry/bootstrap integration were
+implemented separately afterward (`app/worker/repo_snapshot_sync_handler.py`,
+`app/worker/bootstrap.py`); their historical exclusion from P4 does not mean
+they remain unimplemented. The other P4 exclusions above remain outside the P4
+persistence delivery.
 
 ---
 
@@ -647,10 +675,10 @@ Test ownership after M1/M2:
 | M2 Validate payload (implemented) | `user_id` canonical UUID validation, `repo-snapshot:<repository_id>:<request_id>` retry/new-request behavior, `JobIdempotencyConflictError` on changed `user_id` under the same request key, secret-material checks, `AnalysisRunPayload` inheritance, compatibility negatives. |
 | M3 Validate repository ownership/eligibility | DB-only, execution-time check: repo exists, `Repository.is_active = TRUE`, and payload `user_id` has `UserInstallationAccess` for the repo's current installation; missing/inactive repo, missing user, missing access, cross-installation repo, and enqueue-to-exec ownership change fail closed as terminal `repo_snapshot_access_denied` with no GitHub HTTP and no existence leak. Multiple users per installation allowed; never infer owner. |
 | M4 Validate installation lifecycle | DB-only, execution-time check: `GitHubInstallation.deleted_at IS NULL` and `suspended_at IS NULL`; deleted/suspended installation fails closed as terminal `repo_snapshot_access_denied` with no lifecycle mutation and no GitHub HTTP. |
-| M5 Implement handler (+ M6 integration) — implemented | Ref/commit resolution (P2), `RepositoryRetrievalContext` split and no DB tx during HTTP (P3), `RepositorySnapshotPersistenceLimits` size/serialization gates and `save_if_absent`/`get` (P4 store only; P4 excludes M5 orchestration and registry integration), duplicate execution, logging redaction, typed success/failure results. M5 consumes the P3 DB-free retrieval path directly; M6 is not a prerequisite under approved Option A. |
-| M9 Add success tests | Successful end-to-end sync, persisted strict `RepositoryCodeSnapshot`, idempotent repeat (no duplicate artifact), new-commit snapshot. |
-| M10 Add failure tests | Full failure taxonomy (terminal vs retryable, `handler_error`, `execution_timeout`, `job.lease_lost`), inaccessible/deleted repositories, exhaustion. |
-| M11 Add MySQL integration tests | Opt-in `CODEVANTA_TEST_MYSQL_URL`: binary collation uniqueness for enqueue keys, binary `commit_sha` and parent-compatible `repository_id` collation for snapshot `(repository_id, commit_sha)`, surrogate-UUID PK and portable length checks, linear migration from `f6a7b8c9d0e1`, strict JSON dictionary round-trip, `RepositorySnapshotPersistenceLimits` size limits (including 1,000 skipped-file rejection and terminal error-1153 classification), UTC timestamps, and transaction-isolation duplicate-save behavior. |
+| M5 Implement handler (+ M6 integration) — implemented | Implemented `RepoSnapshotSyncHandler` orchestration (`app/worker/repo_snapshot_sync_handler.py`) consuming P2 ref/commit resolution, P3 `RepositoryRetrievalContext`/DB-free retrieval split, and P4 `RepositorySnapshotPersistenceLimits` + `save_if_absent`/`get` persistence gates. Default worker registry/bootstrap registers the handler (`app/worker/bootstrap.py`). Covers duplicate execution/no-overwrite read path, logging redaction, and typed success/failure results. M5 consumes the P3 DB-free retrieval path directly; M6 is not a prerequisite under approved Option A. |
+| M9 Add success tests | Planned/owned success scenarios (successful end-to-end sync, persisted strict `RepositoryCodeSnapshot`, idempotent repeat/no duplicate artifact, new-commit snapshot). Test modules/cases exist (e.g. `Backend/tests/test_repo_snapshot_sync_handler.py`: `test_successful_snapshot_retrieval_and_persistence`, `test_duplicate_snapshot_is_successful_no_op`, `test_moved_head_persists_new_immutable_snapshot`, `test_runtime_end_to_end_success_with_test_only_enqueue`); test execution/passing is not claimed by this document revision. |
+| M10 Add failure tests | Planned/owned failure scenarios (terminal vs retryable taxonomy, `handler_error`, `execution_timeout`/lease-lost runtime outcomes, inaccessible/deleted repositories, exhaustion). Test modules/cases exist (e.g. `Backend/tests/test_repo_snapshot_sync_handler.py`: authorization/ref/provider/limit/store/integrity/corrupt-snapshot/runtime-failure cases); related ownership/lifecycle/resolver/retrieval-split/persistence/store tests also exist. Test execution/passing and complete planned-scenario coverage are not claimed by this document revision. |
+| M11 Add MySQL integration tests | Opt-in MySQL integration test cases are present in `Backend/tests/test_repository_snapshot_store_mysql.py` (scratch DB upgraded to Alembic `head`; binary `commit_sha`/parent-compatible `repository_id` collation behavior, FK/length checks, strict JSON round-trip/no-overwrite, skipped-file limit/corrupt-JSON handling, stale-snapshot/concurrent-save behavior). The snapshot migration chain is `9c432d0069fc` (down_revision `f6a7b8c9d0e1`) hardened by `a7b8c9d0e1f2`; current file-based Alembic head is `c9d0e1f2a3b4` (deployed DB revision not verified). Test execution/passing is not claimed by this document revision. |
 
 Original Day 5 task sequence and prerequisite conflicts:
 
