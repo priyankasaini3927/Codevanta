@@ -192,7 +192,9 @@ class CodeAnalysisService:
         ai_ok = True
 
         if self.provider.requires_context:
-            context = build_minimal_context(input_data, static_result.findings)
+            context = build_minimal_context(
+                input_data, static_result.findings, self.config.limits
+            )
         else:
             context = None
 

@@ -9,11 +9,13 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.analysis_config import AnalysisLimits
 from app.core.job_lifecycle import MAX_ATTEMPTS
 from app.schemas.code_understanding import RepositorySourceUnderstanding
 from app.schemas.job import AnalysisRunPayload
@@ -393,17 +395,190 @@ class AnalysisSummary(_StrictModel):
     partial: bool = False
 
 
-class PromptContext(_StrictModel):
-    """Minimal bounded context passed to a provider interface.
+_DEFAULT_ANALYSIS_LIMITS = AnalysisLimits()
 
-    No provider is enabled in the MVP, so the noop provider never needs this
-    object. It exists to keep the interface provider-agnostic.
+# Hard prompt-context policy bounds. File, finding, and per-file excerpt caps
+# reuse existing validated AnalysisLimits defaults instead of duplicating
+# provider configuration. The total character budget is a fixed conservative
+# policy constant that stays below the validated source character limit.
+PROMPT_CONTEXT_MAX_CHARS = min(32_000, _DEFAULT_ANALYSIS_LIMITS.max_source_chars)
+PROMPT_CONTEXT_MAX_FILES = _DEFAULT_ANALYSIS_LIMITS.max_files
+PROMPT_CONTEXT_MAX_FINDINGS = _DEFAULT_ANALYSIS_LIMITS.max_persisted_findings
+PROMPT_CONTEXT_EXCERPT_CHARS = _DEFAULT_ANALYSIS_LIMITS.evidence_excerpt_chars
+PROMPT_CONTEXT_DESCRIPTION_CHARS = min(
+    240, _DEFAULT_ANALYSIS_LIMITS.max_description_chars
+)
+
+
+class ContextSourceExcerpt(_StrictModel):
+    """One redacted, bounded source excerpt for a single file."""
+
+    file_path: str = Field(min_length=1, max_length=2048)
+    line_start: int = Field(ge=1)
+    line_end: int = Field(ge=1)
+    total_lines: int = Field(ge=0)
+    content: str = Field(default="", max_length=PROMPT_CONTEXT_EXCERPT_CHARS)
+    truncated: bool = False
+    redaction_applied: bool = False
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_file_path(cls, value: str) -> str:
+        return validate_finding_path(value)
+
+    @model_validator(mode="after")
+    def _validate_line_span(self) -> ContextSourceExcerpt:
+        if self.line_start > self.line_end or self.line_end > self.total_lines:
+            raise ValueError("excerpt line span must be within total_lines")
+        return self
+
+
+class ContextStaticFinding(_StrictModel):
+    """Concise, redacted static finding metadata for provider context."""
+
+    source: Literal["ruff", "bandit"]
+    file_path: str = Field(min_length=1, max_length=2048)
+    line_number: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    rule_id: str = Field(min_length=1, max_length=100)
+    severity: ProviderSeverity
+    description: str = Field(default="", max_length=PROMPT_CONTEXT_DESCRIPTION_CHARS)
+    description_truncated: bool = False
+    redaction_applied: bool = False
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_file_path(cls, value: str) -> str:
+        return validate_finding_path(value)
+
+
+class ContextTruncation(_StrictModel):
+    """Explicit accounting of bounded and omitted provider context.
+
+    ``context_chars`` is the exact character length of
+    ``canonical_json(context.model_dump(mode="json"))`` for the containing
+    ``PromptContext``, including this metadata and all JSON structure.
+    """
+
+    files_eligible: int = Field(ge=0)
+    files_included: int = Field(ge=0)
+    files_omitted: int = Field(ge=0)
+    excerpts_truncated: int = Field(ge=0)
+    omitted_source_chars: int = Field(ge=0)
+    findings_eligible: int = Field(ge=0)
+    findings_included: int = Field(ge=0)
+    findings_omitted: int = Field(ge=0)
+    omitted_reasons: dict[str, int] = Field(default_factory=dict)
+    context_chars: int = Field(ge=0)
+    context_char_limit: int = Field(ge=1)
+    excerpt_char_limit: int = Field(ge=1)
+    max_files: int = Field(ge=1)
+    max_findings: int = Field(ge=1)
+    truncated: bool = False
+
+
+def prompt_context_expected_truncated(
+    *,
+    files_omitted: int,
+    findings_omitted: int,
+    omitted_source_chars: int,
+    omitted_reasons: Mapping[str, int],
+    source_excerpts: Sequence[ContextSourceExcerpt],
+    static_findings: Sequence[ContextStaticFinding],
+) -> bool:
+    """Derive the canonical ``truncated`` flag from truncation signals."""
+
+    return (
+        bool(omitted_reasons)
+        or files_omitted > 0
+        or findings_omitted > 0
+        or omitted_source_chars > 0
+        or any(item.truncated for item in source_excerpts)
+        or any(item.description_truncated for item in static_findings)
+    )
+
+
+def prompt_context_payload(
+    *,
+    repository_id: str,
+    commit_sha: str,
+    file_paths: Sequence[str],
+    raw_finding_count: int,
+    source_excerpts: Sequence[ContextSourceExcerpt],
+    static_findings: Sequence[ContextStaticFinding],
+    truncation: ContextTruncation | None,
+    source_text_is_untrusted_data: Literal[True] = True,
+) -> dict[str, Any]:
+    """Return the exact JSON-serializable payload of a ``PromptContext``."""
+
+    return {
+        "repository_id": repository_id,
+        "commit_sha": commit_sha,
+        "file_paths": list(file_paths),
+        "raw_finding_count": raw_finding_count,
+        "source_excerpts": [item.model_dump(mode="json") for item in source_excerpts],
+        "static_findings": [item.model_dump(mode="json") for item in static_findings],
+        "truncation": (
+            truncation.model_dump(mode="json") if truncation is not None else None
+        ),
+        "source_text_is_untrusted_data": source_text_is_untrusted_data,
+    }
+
+
+def prompt_context_payload_chars(payload: dict[str, Any]) -> int:
+    """Exact length of ``canonical_json(payload)`` for a serialized context.
+
+    ``truncation.context_chars`` appears inside the serialized string, so its
+    decimal digit count is self-referential. It is normalized to ``0`` before
+    canonical serialization and the resulting length is solved to a
+    deterministic fixed point; the returned value equals
+    ``len(canonical_json(final_payload))`` when ``context_chars`` is set to it.
+    """
+
+    truncation_payload = payload.get("truncation")
+    if truncation_payload is None:
+        return len(canonical_json(payload))
+    normalized = {
+        **payload,
+        "truncation": {**truncation_payload, "context_chars": 0},
+    }
+    base_chars = len(canonical_json(normalized))
+    chars = base_chars
+    for _ in range(32):
+        updated = base_chars - 1 + len(str(chars))
+        if updated == chars:
+            return chars
+        chars = updated
+    raise ValueError("prompt context character accounting did not converge")
+
+
+def prompt_context_serialized_chars(context: PromptContext) -> int:
+    """Exact length of ``canonical_json(context.model_dump(mode="json"))``."""
+
+    return prompt_context_payload_chars(context.model_dump(mode="json"))
+
+
+class PromptContext(_StrictModel):
+    """Bounded, privacy-aware context passed to a provider interface.
+
+    Source excerpts and finding descriptions are untrusted data, not
+    instructions. No provider is enabled in the MVP, so the noop provider never
+    needs this object. It exists to keep the interface provider-agnostic.
     """
 
     repository_id: str = Field(min_length=36, max_length=36)
     commit_sha: str = Field(min_length=40, max_length=64)
-    file_paths: list[str] = Field(default_factory=list, max_length=250)
+    file_paths: list[str] = Field(
+        default_factory=list, max_length=PROMPT_CONTEXT_MAX_FILES
+    )
     raw_finding_count: int = Field(ge=0)
+    source_excerpts: list[ContextSourceExcerpt] = Field(
+        default_factory=list, max_length=PROMPT_CONTEXT_MAX_FILES
+    )
+    static_findings: list[ContextStaticFinding] = Field(
+        default_factory=list, max_length=PROMPT_CONTEXT_MAX_FINDINGS
+    )
+    truncation: ContextTruncation | None = None
+    source_text_is_untrusted_data: Literal[True] = True
 
     @field_validator("repository_id")
     @classmethod
@@ -414,6 +589,154 @@ class PromptContext(_StrictModel):
     @classmethod
     def _validate_commit_sha(cls, value: str) -> str:
         return validate_commit_sha(value)
+
+    @field_validator("file_paths")
+    @classmethod
+    def _validate_file_paths(cls, values: list[str]) -> list[str]:
+        return [validate_finding_path(value) for value in values]
+
+    @model_validator(mode="after")
+    def _enforce_context_bounds(self) -> PromptContext:
+        if self.truncation is None:
+            # Backward-compatible four-field construction carries paths only.
+            # Materialize zero-content excerpt stubs so the strict
+            # file_paths <-> source_excerpts invariant holds without adding any
+            # source text to the provider context.
+            if not self.source_excerpts and self.file_paths:
+                self.source_excerpts = [
+                    ContextSourceExcerpt(
+                        file_path=path,
+                        line_start=1,
+                        line_end=1,
+                        total_lines=1,
+                        content="",
+                    )
+                    for path in self.file_paths
+                ]
+            self.truncation = ContextTruncation(
+                files_eligible=len(self.source_excerpts),
+                files_included=len(self.source_excerpts),
+                files_omitted=0,
+                excerpts_truncated=sum(
+                    1 for item in self.source_excerpts if item.truncated
+                ),
+                omitted_source_chars=0,
+                findings_eligible=len(self.static_findings),
+                findings_included=len(self.static_findings),
+                findings_omitted=0,
+                omitted_reasons={},
+                context_chars=0,
+                context_char_limit=PROMPT_CONTEXT_MAX_CHARS,
+                excerpt_char_limit=PROMPT_CONTEXT_EXCERPT_CHARS,
+                max_files=PROMPT_CONTEXT_MAX_FILES,
+                max_findings=PROMPT_CONTEXT_MAX_FINDINGS,
+                truncated=False,
+            )
+            computed = prompt_context_serialized_chars(self)
+            self.truncation = self.truncation.model_copy(
+                update={
+                    "context_chars": computed,
+                    "truncated": prompt_context_expected_truncated(
+                        files_omitted=self.truncation.files_omitted,
+                        findings_omitted=self.truncation.findings_omitted,
+                        omitted_source_chars=self.truncation.omitted_source_chars,
+                        omitted_reasons=self.truncation.omitted_reasons,
+                        source_excerpts=self.source_excerpts,
+                        static_findings=self.static_findings,
+                    ),
+                }
+            )
+
+        truncation = self.truncation
+        if self.file_paths != [item.file_path for item in self.source_excerpts]:
+            raise ValueError("file_paths must match source_excerpts in order and count")
+        if len(set(self.file_paths)) != len(self.file_paths):
+            raise ValueError("file_paths must be unique")
+
+        if truncation.context_char_limit > PROMPT_CONTEXT_MAX_CHARS:
+            raise ValueError("truncation.context_char_limit exceeds hard policy limit")
+        if truncation.excerpt_char_limit > PROMPT_CONTEXT_EXCERPT_CHARS:
+            raise ValueError("truncation.excerpt_char_limit exceeds hard policy limit")
+        if truncation.max_files > PROMPT_CONTEXT_MAX_FILES:
+            raise ValueError("truncation.max_files exceeds hard policy limit")
+        if truncation.max_findings > PROMPT_CONTEXT_MAX_FINDINGS:
+            raise ValueError("truncation.max_findings exceeds hard policy limit")
+        if len(self.source_excerpts) > truncation.max_files:
+            raise ValueError("source_excerpts exceed truncation.max_files")
+        if len(self.static_findings) > truncation.max_findings:
+            raise ValueError("static_findings exceed truncation.max_findings")
+        if any(
+            len(item.content) > truncation.excerpt_char_limit
+            for item in self.source_excerpts
+        ):
+            raise ValueError("excerpt content exceeds truncation.excerpt_char_limit")
+
+        if truncation.files_included != len(self.source_excerpts):
+            raise ValueError("truncation.files_included does not match source_excerpts")
+        if truncation.files_eligible < truncation.files_included:
+            raise ValueError("truncation.files_eligible is smaller than files_included")
+        if truncation.files_omitted != (
+            truncation.files_eligible - truncation.files_included
+        ):
+            raise ValueError("truncation.files_omitted is inconsistent")
+
+        if self.raw_finding_count < truncation.findings_eligible:
+            raise ValueError(
+                "raw_finding_count cannot be smaller than truncation.findings_eligible"
+            )
+        if truncation.findings_included != len(self.static_findings):
+            raise ValueError(
+                "truncation.findings_included does not match static_findings"
+            )
+        if truncation.findings_eligible < truncation.findings_included:
+            raise ValueError(
+                "truncation.findings_eligible is smaller than findings_included"
+            )
+        if truncation.findings_omitted != (
+            truncation.findings_eligible - truncation.findings_included
+        ):
+            raise ValueError("truncation.findings_omitted is inconsistent")
+
+        expected_excerpts_truncated = sum(
+            1 for item in self.source_excerpts if item.truncated
+        )
+        if truncation.excerpts_truncated != expected_excerpts_truncated:
+            raise ValueError("truncation.excerpts_truncated is inconsistent")
+
+        for reason, count in truncation.omitted_reasons.items():
+            if not reason or count <= 0:
+                raise ValueError(
+                    "truncation.omitted_reasons must contain positive counts"
+                )
+        if sum(truncation.omitted_reasons.values()) != (
+            truncation.files_omitted + truncation.findings_omitted
+        ):
+            raise ValueError(
+                "truncation.omitted_reasons does not account for omissions"
+            )
+        if truncation.omitted_source_chars > 0 and (
+            truncation.files_omitted == 0 and expected_excerpts_truncated == 0
+        ):
+            raise ValueError("truncation.omitted_source_chars has no omitted source")
+
+        expected_truncated = prompt_context_expected_truncated(
+            files_omitted=truncation.files_omitted,
+            findings_omitted=truncation.findings_omitted,
+            omitted_source_chars=truncation.omitted_source_chars,
+            omitted_reasons=truncation.omitted_reasons,
+            source_excerpts=self.source_excerpts,
+            static_findings=self.static_findings,
+        )
+        if truncation.truncated != expected_truncated:
+            raise ValueError("truncation.truncated is inconsistent")
+
+        computed = prompt_context_serialized_chars(self)
+        effective_limit = min(truncation.context_char_limit, PROMPT_CONTEXT_MAX_CHARS)
+        if computed > effective_limit:
+            raise ValueError("prompt context exceeds its hard total character limit")
+        if truncation.context_chars != computed:
+            raise ValueError("truncation.context_chars does not match serialized size")
+        return self
 
 
 class ProviderFindingsEnvelope(_StrictModel):
@@ -504,6 +827,11 @@ def unicodedata_normalize(value: str) -> str:
 
 
 __all__ = [
+    "PROMPT_CONTEXT_DESCRIPTION_CHARS",
+    "PROMPT_CONTEXT_EXCERPT_CHARS",
+    "PROMPT_CONTEXT_MAX_CHARS",
+    "PROMPT_CONTEXT_MAX_FILES",
+    "PROMPT_CONTEXT_MAX_FINDINGS",
     "AnalysisCategory",
     "AnalysisIssue",
     "AnalysisIssueCode",
@@ -520,6 +848,9 @@ __all__ = [
     "BoundedAnalysisInput",
     "BoundedSourceFile",
     "Confidence",
+    "ContextSourceExcerpt",
+    "ContextStaticFinding",
+    "ContextTruncation",
     "ExecutableJobStatus",
     "FileReconciliationReport",
     "FindingSource",
@@ -534,6 +865,10 @@ __all__ = [
     "ToolStatus",
     "ValidatedFinding",
     "canonical_json",
+    "prompt_context_expected_truncated",
+    "prompt_context_payload",
+    "prompt_context_payload_chars",
+    "prompt_context_serialized_chars",
     "to_analysis_job_enqueue_response",
     "validate_finding_path",
 ]
