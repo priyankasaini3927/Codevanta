@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
-from pydantic import field_validator, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -51,7 +51,11 @@ class Settings(BaseSettings):
     SESSION_COOKIE_SAMESITE: Literal["lax", "strict", "none"] = "lax"
 
     # Analysis Engine
-    ANALYSIS_PROVIDER: Literal["noop"] = "noop"
+    ANALYSIS_PROVIDER: Literal["noop", "groq"] = "noop"
+    ANALYSIS_GROQ_API_KEY: SecretStr = SecretStr("")
+    ANALYSIS_GROQ_MODEL: str = "openai/gpt-oss-120b"
+    ANALYSIS_PROVIDER_TIMEOUT_SECONDS: int = 20
+    ANALYSIS_PROVIDER_MAX_RETRIES: int = 2
     ANALYSIS_MAX_FILES: int = 250
     ANALYSIS_MAX_RAW_FINDINGS: int = 1_000
     ANALYSIS_MAX_PERSISTED_FINDINGS: int = 500
@@ -93,6 +97,37 @@ class Settings(BaseSettings):
 
         if isinstance(value, str) and value.strip().isdigit():
             return int(value.strip())
+
+        return value
+
+    @field_validator(
+        "ANALYSIS_PROVIDER_TIMEOUT_SECONDS",
+        "ANALYSIS_PROVIDER_MAX_RETRIES",
+        mode="before",
+    )
+    @classmethod
+    def validate_analysis_provider_int_fields(cls, value: object, info) -> object:
+        """Reject booleans and accept integer strings for provider settings."""
+
+        field_name = info.field_name
+
+        if isinstance(value, bool):
+            raise ValueError(f"{field_name} must be an integer")
+
+        if isinstance(value, str):
+            stripped = value.strip()
+            if re.fullmatch(r"[+-]?\d+", stripped):
+                return int(stripped)
+
+        return value
+
+    @field_validator("ANALYSIS_GROQ_MODEL")
+    @classmethod
+    def validate_analysis_groq_model(cls, value: str) -> str:
+        """Validate model identifiers without echoing the supplied value."""
+
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
+            raise ValueError("ANALYSIS_GROQ_MODEL must be a valid model identifier")
 
         return value
 
@@ -331,6 +366,24 @@ class Settings(BaseSettings):
 
             if not re.fullmatch(r"[A-Za-z0-9._:-]+", self.WORKER_ID):
                 raise ValueError("WORKER_ID contains invalid characters")
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_analysis_provider_settings(self) -> "Settings":
+        if self.ANALYSIS_PROVIDER_TIMEOUT_SECONDS <= 0:
+            raise ValueError("ANALYSIS_PROVIDER_TIMEOUT_SECONDS must be positive")
+
+        if self.ANALYSIS_PROVIDER_MAX_RETRIES < 0:
+            raise ValueError("ANALYSIS_PROVIDER_MAX_RETRIES must not be negative")
+
+        if self.ANALYSIS_PROVIDER == "groq" and (
+            not isinstance(self.ANALYSIS_GROQ_API_KEY, SecretStr)
+            or not self.ANALYSIS_GROQ_API_KEY.get_secret_value().strip()
+        ):
+            raise ValueError(
+                "ANALYSIS_GROQ_API_KEY is required when ANALYSIS_PROVIDER is groq"
+            )
 
         return self
 

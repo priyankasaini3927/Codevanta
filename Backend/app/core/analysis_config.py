@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+
+from pydantic import SecretStr
 
 from app.core.config import MAX_ANALYSIS_TOOL_CONCURRENCY, Settings
 
 APPROVED_RUFF_SELECT = "E4,E7,E9,F,B,S"
 APPROVED_PROVIDER = "noop"
+APPROVED_PROVIDERS = frozenset({"noop", "groq"})
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+# Fixed official Groq API endpoint; intentionally not configurable via settings.
+GROQ_API_BASE_URL = "https://api.groq.com/openai/v1"
+_GROQ_MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 
 
 def _require_positive_int(name: str, value: object) -> int:
@@ -105,18 +113,25 @@ class StaticToolConfig:
             raise ValueError("output_limit_bytes cannot exceed 16 MiB")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class AIProviderConfig:
-    """Minimal provider settings for the noop-only MVP."""
+    """Validated provider settings for the noop default and future Groq adapter.
+
+    The Groq endpoint is fixed (``GROQ_API_BASE_URL``); no arbitrary provider
+    URL is configurable. The API key is held only as a ``SecretStr`` and is
+    excluded from representations and error messages.
+    """
 
     provider_name: str = APPROVED_PROVIDER
     timeout_seconds: int = 20
     max_retries: int = 2
     max_concurrency: int = 1
+    groq_api_key: SecretStr | None = None
+    groq_model: str = DEFAULT_GROQ_MODEL
 
     def __post_init__(self) -> None:
-        if self.provider_name != APPROVED_PROVIDER:
-            raise ValueError("only the noop provider is enabled in the MVP")
+        if self.provider_name not in APPROVED_PROVIDERS:
+            raise ValueError("provider_name must be noop or groq")
 
         _require_positive_int("timeout_seconds", self.timeout_seconds)
 
@@ -127,6 +142,34 @@ class AIProviderConfig:
             raise ValueError("max_retries must not be negative")
 
         _require_positive_int("max_concurrency", self.max_concurrency)
+
+        if self.groq_api_key is not None and not isinstance(
+            self.groq_api_key, SecretStr
+        ):
+            raise TypeError("groq_api_key must be a SecretStr")
+
+        if (
+            not isinstance(self.groq_model, str)
+            or _GROQ_MODEL_PATTERN.fullmatch(self.groq_model) is None
+        ):
+            raise ValueError("groq_model must be a valid model identifier")
+
+        if self.provider_name == "groq" and (
+            self.groq_api_key is None
+            or not self.groq_api_key.get_secret_value().strip()
+        ):
+            raise ValueError("groq provider requires a non-empty API key")
+
+    def __repr__(self) -> str:
+        key_state = "<unset>" if self.groq_api_key is None else "<redacted>"
+        return (
+            f"AIProviderConfig(provider_name={self.provider_name!r}, "
+            f"timeout_seconds={self.timeout_seconds!r}, "
+            f"max_retries={self.max_retries!r}, "
+            f"max_concurrency={self.max_concurrency!r}, "
+            f"groq_api_key={key_state}, "
+            f"groq_model={self.groq_model!r})"
+        )
 
 
 @dataclass(frozen=True)
@@ -166,16 +209,29 @@ def analysis_config_from_settings(settings: Settings) -> AnalysisConfig:
             output_limit_bytes=settings.ANALYSIS_TOOL_OUTPUT_LIMIT_BYTES,
             max_concurrency=settings.ANALYSIS_TOOL_CONCURRENCY,
         ),
-        ai=AIProviderConfig(provider_name=settings.ANALYSIS_PROVIDER),
+        ai=AIProviderConfig(
+            provider_name=settings.ANALYSIS_PROVIDER,
+            timeout_seconds=settings.ANALYSIS_PROVIDER_TIMEOUT_SECONDS,
+            max_retries=settings.ANALYSIS_PROVIDER_MAX_RETRIES,
+            groq_api_key=(
+                settings.ANALYSIS_GROQ_API_KEY
+                if settings.ANALYSIS_GROQ_API_KEY.get_secret_value()
+                else None
+            ),
+            groq_model=settings.ANALYSIS_GROQ_MODEL,
+        ),
     )
 
 
 __all__ = [
     "APPROVED_PROVIDER",
+    "APPROVED_PROVIDERS",
     "APPROVED_RUFF_SELECT",
     "AIProviderConfig",
     "AnalysisConfig",
     "AnalysisLimits",
+    "DEFAULT_GROQ_MODEL",
+    "GROQ_API_BASE_URL",
     "StaticToolConfig",
     "analysis_config_from_settings",
 ]

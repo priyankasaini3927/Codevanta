@@ -167,7 +167,7 @@ def test_noop_provider_returns_no_candidates_and_no_prompts() -> None:
     assert result.unavailable is False
 
 
-def test_only_noop_provider_can_be_configured() -> None:
+def test_unsupported_provider_is_rejected() -> None:
     with pytest.raises(ValueError):
         AIProviderConfig(provider_name="openai")  # type: ignore[arg-type]
 
