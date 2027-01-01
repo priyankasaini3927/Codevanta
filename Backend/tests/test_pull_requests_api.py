@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -9,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.dependencies import get_current_user
 from app.api.v1.installations import get_github_api_client
+from app.core.exceptions import GitHubAppProviderError
 from app.database.session import get_db
 from app.main import create_app
 from app.models.github_installation import GitHubInstallation
@@ -28,11 +31,17 @@ URL = "/api/v1/pull-requests"
 class FakeGitHubApiClient:
     def __init__(self, pull_requests=None):
         self.pull_requests = pull_requests or []
+        self.responses = {}
+        self.fail_paths = set()
         self.calls = []
 
     def get_paginated_list(self, installation_id, path, params=None):
         self.calls.append((installation_id, path, params))
-        return self.pull_requests
+
+        if path in self.fail_paths:
+            raise GitHubAppProviderError()
+
+        return self.responses.get(path, self.pull_requests)
 
 
 @pytest.fixture
@@ -123,6 +132,7 @@ def api_state(api_db):
         "current": user,
         "other": other_user,
         "installation": installation,
+        "repository": repository,
     }
 
 
@@ -165,6 +175,45 @@ def _pull_request(number, state, updated_at, merged_at=None):
         "closed_at": merged_at or (updated_at if state == "closed" else None),
         "merged_at": merged_at,
     }
+
+
+def _add_repository(
+    api_db,
+    *,
+    repository_id,
+    installation_id,
+    github_installation_id,
+    full_name,
+    user_id=USER_ID,
+):
+    installation = GitHubInstallation(
+        id=installation_id,
+        installation_id=github_installation_id,
+        account_login=full_name.split("/")[0],
+        account_type="Organization",
+    )
+
+    access = UserInstallationAccess(
+        id=f"access-{installation_id}",
+        user_id=user_id,
+        installation_id=installation_id,
+        access_role="owner",
+    )
+
+    repository = Repository(
+        id=repository_id,
+        installation_id=installation_id,
+        github_repo_id=github_installation_id + 1000,
+        name=full_name.split("/")[1],
+        full_name=full_name,
+        repo_url=f"https://github.com/{full_name}",
+        default_branch="main",
+    )
+
+    api_db.add_all([installation, access, repository])
+    api_db.commit()
+
+    return installation, repository
 
 
 def test_pull_requests_dashboard_returns_real_github_data(api_client, fake_github):
@@ -288,3 +337,100 @@ def test_pull_requests_dashboard_returns_empty_result_without_repositories(
     assert data["merged"] == 0
     assert data["closed"] == 0
     assert data["pull_requests"] == []
+
+
+def test_pull_requests_dashboard_continues_when_one_repository_fails(
+    api_client, api_db, fake_github
+):
+    _add_repository(
+        api_db,
+        repository_id="55555555-5555-4555-8555-555555555555",
+        installation_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        github_installation_id=999,
+        full_name="octo/second",
+    )
+
+    fake_github.fail_paths.add("/repos/octo/demo/pulls")
+    fake_github.responses["/repos/octo/second/pulls"] = [
+        _pull_request(20, "open", "2026-12-31T12:00:00Z")
+    ]
+
+    response = api_client.get(URL)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+
+    assert data["total"] == 1
+    assert data["open"] == 1
+    assert data["merged"] == 0
+    assert data["closed"] == 0
+    assert [pr["number"] for pr in data["pull_requests"]] == [20]
+    assert data["pull_requests"][0]["repository"]["repository_full_name"] == (
+        "octo/second"
+    )
+
+    assert len(fake_github.calls) == 2
+
+
+def test_pull_requests_dashboard_returns_empty_result_when_all_repositories_fail(
+    api_client, api_db, fake_github
+):
+    _add_repository(
+        api_db,
+        repository_id="55555555-5555-4555-8555-555555555555",
+        installation_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        github_installation_id=999,
+        full_name="octo/second",
+    )
+
+    fake_github.fail_paths.update(
+        {
+            "/repos/octo/demo/pulls",
+            "/repos/octo/second/pulls",
+        }
+    )
+
+    response = api_client.get(URL)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+
+    assert data["total"] == 0
+    assert data["open"] == 0
+    assert data["merged"] == 0
+    assert data["closed"] == 0
+    assert data["pull_requests"] == []
+
+    assert len(fake_github.calls) == 2
+
+
+def test_pull_requests_dashboard_skips_deleted_and_suspended_installations(
+    api_client, api_db, fake_github
+):
+    deleted_installation, _ = _add_repository(
+        api_db,
+        repository_id="55555555-5555-4555-8555-555555555555",
+        installation_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        github_installation_id=999,
+        full_name="deleted-org/deleted-repo",
+    )
+
+    suspended_installation, _ = _add_repository(
+        api_db,
+        repository_id="66666666-6666-4666-8666-666666666666",
+        installation_id="dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        github_installation_id=1000,
+        full_name="suspended-org/suspended-repo",
+    )
+
+    now = datetime.now(UTC)
+    deleted_installation.deleted_at = now
+    suspended_installation.suspended_at = now
+    api_db.commit()
+
+    response = api_client.get(URL)
+
+    assert response.status_code == 200, response.text
+
+    assert len(fake_github.calls) == 1
+    assert fake_github.calls[0][1] == "/repos/octo/demo/pulls"

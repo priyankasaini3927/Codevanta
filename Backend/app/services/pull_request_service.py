@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.exceptions import GitHubAppProviderError
+from app.core.logging import get_logger
 from app.models.github_installation import GitHubInstallation
 from app.models.repository import Repository
 from app.models.user import User
@@ -18,6 +19,8 @@ from app.schemas.pull_requests import (
     PullRequestsDashboardResponse,
 )
 from app.services.github_api_client import GitHubApiClient
+
+logger = get_logger(__name__)
 
 _PULL_REQUESTS_PARAMS = {"state": "all", "per_page": 100}
 
@@ -59,16 +62,33 @@ class PullRequestService:
         for repository, installation in accessible_repositories:
             path = f"/repos/{quote(repository.full_name, safe='/')}/pulls"
 
-            raw_pull_requests = self.api_client.get_paginated_list(
-                installation.installation_id,
-                path,
-                params=dict(_PULL_REQUESTS_PARAMS),
-            )
+            try:
+                raw_pull_requests = self.api_client.get_paginated_list(
+                    installation.installation_id,
+                    path,
+                    params=dict(_PULL_REQUESTS_PARAMS),
+                )
+            except GitHubAppProviderError as exc:
+                # A failure in one repository must not break the entire dashboard.
+                logger.warning(
+                    "Skipping pull request fetch for repository %s (%s)",
+                    repository.full_name,
+                    type(exc).__name__,
+                )
+                continue
 
             for raw_pull_request in raw_pull_requests:
-                pull_requests.append(
-                    self._parse_pull_request(raw_pull_request, repository)
-                )
+                try:
+                    pull_requests.append(
+                        self._parse_pull_request(raw_pull_request, repository)
+                    )
+                except GitHubAppProviderError as exc:
+                    # Skip malformed individual PR data without losing other PRs.
+                    logger.warning(
+                        "Skipping malformed pull request from repository %s (%s)",
+                        repository.full_name,
+                        type(exc).__name__,
+                    )
 
         pull_requests.sort(
             key=lambda pr: pr.updated_at,
