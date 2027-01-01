@@ -218,22 +218,14 @@ def _add_repository(
 
 def test_pull_requests_dashboard_returns_real_github_data(api_client, fake_github):
     fake_github.pull_requests = [
-        _pull_request(
-            10,
-            "open",
-            "2026-12-31T10:00:00Z",
-        ),
+        _pull_request(10, "open", "2026-12-31T10:00:00Z"),
         _pull_request(
             11,
             "closed",
             "2026-12-30T10:00:00Z",
             merged_at="2026-12-30T10:00:00Z",
         ),
-        _pull_request(
-            12,
-            "closed",
-            "2026-12-29T10:00:00Z",
-        ),
+        _pull_request(12, "closed", "2026-12-29T10:00:00Z"),
     ]
 
     response = api_client.get(URL)
@@ -271,6 +263,42 @@ def test_pull_requests_dashboard_returns_real_github_data(api_client, fake_githu
             {"state": "all", "per_page": 100},
         )
     ]
+
+
+def test_pull_requests_dashboard_reports_malformed_individual_records(
+    api_client, fake_github
+):
+    valid_pull_request = _pull_request(
+        30,
+        "open",
+        "2026-12-31T10:00:00Z",
+    )
+
+    malformed_pull_request = _pull_request(
+        31,
+        "open",
+        "2026-12-31T11:00:00Z",
+    )
+    malformed_pull_request["user"] = None
+
+    fake_github.pull_requests = [
+        valid_pull_request,
+        malformed_pull_request,
+        {"invalid": "record"},
+    ]
+
+    response = api_client.get(URL)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+
+    assert data["has_partial_failures"] is True
+    assert data["failed_repositories"] == ["octo/demo"]
+    assert data["total"] == 1
+    assert data["open"] == 1
+    assert data["merged"] == 0
+    assert data["closed"] == 0
+    assert [pr["number"] for pr in data["pull_requests"]] == [30]
 
 
 def test_pull_requests_dashboard_only_fetches_accessible_repositories(
@@ -400,8 +428,8 @@ def test_pull_requests_dashboard_returns_empty_result_when_all_repositories_fail
     data = response.json()["data"]
     assert data["has_partial_failures"] is True
     assert set(data["failed_repositories"]) == {
-      "octo/demo",
-      "octo/second",
+        "octo/demo",
+        "octo/second",
     }
 
     assert data["total"] == 0
@@ -440,6 +468,5 @@ def test_pull_requests_dashboard_skips_deleted_and_suspended_installations(
     response = api_client.get(URL)
 
     assert response.status_code == 200, response.text
-
     assert len(fake_github.calls) == 1
     assert fake_github.calls[0][1] == "/repos/octo/demo/pulls"

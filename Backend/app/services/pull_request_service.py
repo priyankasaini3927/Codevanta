@@ -70,7 +70,6 @@ class PullRequestService:
                     params=dict(_PULL_REQUESTS_PARAMS),
                 )
             except GitHubAppProviderError as exc:
-                # A failure in one repository must not break the entire dashboard.
                 failed_repositories.append(repository.full_name)
                 logger.warning(
                     "Skipping pull request fetch for repository %s (%s)",
@@ -79,18 +78,23 @@ class PullRequestService:
                 )
                 continue
 
+            repository_has_malformed_records = False
+
             for raw_pull_request in raw_pull_requests:
                 try:
                     pull_requests.append(
                         self._parse_pull_request(raw_pull_request, repository)
                     )
                 except GitHubAppProviderError as exc:
-                    # Skip malformed individual PR data without losing other PRs.
+                    repository_has_malformed_records = True
                     logger.warning(
                         "Skipping malformed pull request from repository %s (%s)",
                         repository.full_name,
                         type(exc).__name__,
                     )
+
+            if repository_has_malformed_records:
+                failed_repositories.append(repository.full_name)
 
         pull_requests.sort(
             key=lambda pr: pr.updated_at,
@@ -104,7 +108,6 @@ class PullRequestService:
             closed=sum(pr.state == "closed" for pr in pull_requests),
             has_partial_failures=bool(failed_repositories),
             failed_repositories=failed_repositories,
-
             pull_requests=pull_requests,
         )
 
