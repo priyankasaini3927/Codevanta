@@ -26,8 +26,8 @@ It returns the newly created `Job` or an existing matching job.
 
 | Job type | Payload schema | Required fields |
 |---|---|---|
-| `repo_snapshot_sync` | `RepoSnapshotSyncPayload` | `repository_id` |
-| `analysis_run` | `AnalysisRunPayload` | `repository_id`, `commit_sha` |
+| `repo_snapshot_sync` | `RepoSnapshotSyncPayload` | `repository_id`, `user_id` |
+| `analysis_run` | `AnalysisRunPayload` | `repository_id`, `user_id`, `commit_sha` |
 
 The service requires the job type to exist in both the executable lifecycle registry and its payload-model registry.
 
