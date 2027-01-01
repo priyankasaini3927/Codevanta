@@ -58,15 +58,21 @@ function formatRelativeTime(date) {
     const minutes = Math.floor(difference / 60000);
 
     if (minutes < 1) return "Just now";
-    if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+    if (minutes < 60) {
+        return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+    }
 
     const hours = Math.floor(minutes / 60);
 
-    if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+    if (hours < 24) {
+        return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+    }
 
     const days = Math.floor(hours / 24);
 
-    if (days < 7) return `${days} day${days === 1 ? "" : "s"} ago`;
+    if (days < 7) {
+        return `${days} day${days === 1 ? "" : "s"} ago`;
+    }
 
     return formatDate(date);
 }
@@ -96,6 +102,47 @@ function PullRequests() {
     const [sortOrder, setSortOrder] = useState("newest");
     const [selectedPR, setSelectedPR] = useState(null);
 
+    // Initial API request.
+    useEffect(() => {
+        let cancelled = false;
+
+        api.get("/pull-requests")
+            .then((response) => {
+                if (!response.data?.success || !response.data?.data) {
+                    throw new Error(
+                        response.data?.message ||
+                        "Unable to load pull requests."
+                    );
+                }
+
+                if (!cancelled) {
+                    setDashboard(response.data.data);
+                    setError("");
+                }
+            })
+            .catch((err) => {
+                if (cancelled) return;
+
+                console.error("Failed to fetch pull requests:", err);
+
+                setError(
+                    err.response?.data?.message ||
+                    err.message ||
+                    "Unable to load pull requests. Please try again."
+                );
+            })
+            .finally(() => {
+                if (!cancelled) {
+                    setLoading(false);
+                }
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, []);
+
+    // Refresh and retry API request.
     const fetchPullRequests = useCallback(async () => {
         try {
             setLoading(true);
@@ -105,7 +152,8 @@ function PullRequests() {
 
             if (!response.data?.success || !response.data?.data) {
                 throw new Error(
-                    response.data?.message || "Unable to load pull requests."
+                    response.data?.message ||
+                    "Unable to load pull requests."
                 );
             }
 
@@ -123,17 +171,18 @@ function PullRequests() {
         }
     }, []);
 
-    useEffect(() => {
-        fetchPullRequests();
-    }, [fetchPullRequests]);
-
-    const pullRequests = dashboard.pull_requests || [];
+    const pullRequests = useMemo(
+        () => dashboard.pull_requests ?? [],
+        [dashboard.pull_requests]
+    );
 
     const repositories = useMemo(
         () => [
             "All",
             ...new Set(
-                pullRequests.map((pr) => pr.repository.repository_full_name)
+                pullRequests.map(
+                    (pr) => pr.repository.repository_full_name
+                )
             ),
         ],
         [pullRequests]
@@ -279,17 +328,17 @@ function PullRequests() {
                                     onClick={() => setActiveFilter(stat.filter)}
                                     aria-pressed={isActive}
                                     disabled={loading || Boolean(error)}
-                                    className={`text - left bg - [#111126] border rounded - 2xl p - 5 transition hover: border - purple - 500 / 50 hover: bg - [#17152f] disabled: opacity - 50 ${isActive
+                                    className={`text-left bg-[#111126] border rounded-2xl p-5 transition hover:border-purple-500/50 hover:bg-[#17152f] disabled:opacity-50 ${isActive
                                         ? "border-purple-500/60 shadow-lg shadow-purple-900/20"
                                         : "border-purple-500/15"
-                                        } `}
+                                        }`}
                                 >
                                     <div className="flex items-center justify-between mb-5">
                                         <span className="text-gray-400 text-sm">
                                             {stat.label}
                                         </span>
 
-                                        <div className={`p - 2.5 rounded - xl ${stat.bg} `}>
+                                        <div className={`p-2.5 rounded-xl ${stat.bg}`}>
                                             <Icon size={19} className={stat.color} />
                                         </div>
                                     </div>
@@ -363,10 +412,10 @@ function PullRequests() {
                                         key={filter}
                                         onClick={() => setActiveFilter(filter)}
                                         aria-pressed={activeFilter === filter}
-                                        className={`px - 4 py - 2 rounded - lg text - sm transition ${activeFilter === filter
+                                        className={`px-4 py-2 rounded-lg text-sm transition ${activeFilter === filter
                                             ? "bg-purple-600 text-white shadow-lg shadow-purple-900/30"
                                             : "bg-[#1A1A32] text-gray-400 hover:text-white hover:bg-[#252541]"
-                                            } `}
+                                            }`}
                                     >
                                         {filter}
                                     </button>
@@ -431,9 +480,11 @@ function PullRequests() {
                                     size={30}
                                     className="mx-auto text-purple-400 animate-spin mb-4"
                                 />
+
                                 <p className="text-gray-300 font-medium">
                                     Loading pull requests...
                                 </p>
+
                                 <p className="text-sm text-gray-500 mt-2">
                                     Fetching data from your connected GitHub repositories.
                                 </p>
@@ -478,7 +529,7 @@ function PullRequests() {
                                         return (
                                             <button
                                                 type="button"
-                                                key={`${pr.repository.repository_id} -${pr.id} `}
+                                                key={`${pr.repository.repository_id}-${pr.id}`}
                                                 onClick={() => setSelectedPR(pr)}
                                                 className="w-full text-left p-5 md:p-6 hover:bg-purple-500/[0.07] transition cursor-pointer focus:outline-none focus:bg-purple-500/[0.07]"
                                             >
@@ -497,7 +548,9 @@ function PullRequests() {
                                                                     #{pr.number}
                                                                 </span>
 
-                                                                <span className="text-gray-600">•</span>
+                                                                <span className="text-gray-600">
+                                                                    •
+                                                                </span>
 
                                                                 <span className="text-xs text-gray-400">
                                                                     {pr.repository.repository_full_name}
@@ -521,11 +574,16 @@ function PullRequests() {
                                                             {/* Branch Information */}
                                                             <div className="flex flex-wrap items-center gap-2 mt-4">
                                                                 <span className="flex items-center gap-2 text-xs bg-[#202039] text-gray-300 px-3 py-2 rounded-lg max-w-full break-all">
-                                                                    <GitBranch size={13} className="text-purple-400 shrink-0" />
+                                                                    <GitBranch
+                                                                        size={13}
+                                                                        className="text-purple-400 shrink-0"
+                                                                    />
                                                                     {pr.source_branch}
                                                                 </span>
 
-                                                                <span className="text-gray-500 text-xs">→</span>
+                                                                <span className="text-gray-500 text-xs">
+                                                                    →
+                                                                </span>
 
                                                                 <span className="text-xs bg-[#202039] text-gray-300 px-3 py-2 rounded-lg break-all">
                                                                     {pr.target_branch}
@@ -534,7 +592,7 @@ function PullRequests() {
 
                                                             {/* Status */}
                                                             <div className="flex flex-wrap items-center gap-3 mt-4">
-                                                                <span className={`flex items - center gap - 1.5 text - xs px - 2.5 py - 1.5 rounded - md border ${STATUS_STYLES[status]} `}>
+                                                                <span className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md border ${STATUS_STYLES[status]}`}>
                                                                     <StatusIcon size={13} />
                                                                     {status}
                                                                 </span>
@@ -557,7 +615,7 @@ function PullRequests() {
                                                                 {pr.author.avatar_url ? (
                                                                     <img
                                                                         src={pr.author.avatar_url}
-                                                                        alt={`${pr.author.login} 's avatar`}
+                                                                        alt={`${pr.author.login}'s avatar`}
                                                                         className="w-7 h-7 rounded-full object-cover"
                                                                     />
                                                                 ) : (
@@ -569,16 +627,16 @@ function PullRequests() {
                                                                 <span className="text-xs text-gray-400">
                                                                     {pr.author.login}
                                                                 </span>
-                                                            </div >
-                                                        </div >
+                                                            </div>
+                                                        </div>
 
                                                         <ArrowUpRight
                                                             size={18}
                                                             className="text-gray-500"
                                                         />
-                                                    </div >
-                                                </div >
-                                            </button >
+                                                    </div>
+                                                </div>
+                                            </button>
                                         );
                                     })
                                 ) : (
@@ -611,262 +669,263 @@ function PullRequests() {
                                         )}
                                     </div>
                                 )}
-                            </div >
+                            </div>
                         )}
 
                         {/* Footer */}
-                        {
-                            !loading && !error && (
-                                <div className="px-6 py-4 border-t border-purple-500/10 text-xs text-gray-500">
-                                    Showing {filteredRequests.length} of {dashboard.total} pull requests
-                                </div>
-                            )
-                        }
-                    </div >
+                        {!loading && !error && (
+                            <div className="px-6 py-4 border-t border-purple-500/10 text-xs text-gray-500">
+                                Showing {filteredRequests.length} of {dashboard.total} pull requests
+                            </div>
+                        )}
+                    </div>
 
                     {/* Integration Notice */}
-                    {
-                        !loading && !error && (
-                            <div className="mt-6 flex items-start gap-2 text-xs text-gray-500">
-                                <Sparkles size={14} className="text-purple-400 shrink-0 mt-0.5" />
-                                <span>
-                                    Live GitHub data. Pull requests are fetched from repositories accessible through your connected GitHub installations.
-                                </span>
-                            </div>
-                        )
-                    }
-                </div >
-            </div >
+                    {!loading && !error && (
+                        <div className="mt-6 flex items-start gap-2 text-xs text-gray-500">
+                            <Sparkles
+                                size={14}
+                                className="text-purple-400 shrink-0 mt-0.5"
+                            />
+
+                            <span>
+                                Live GitHub data. Pull requests are fetched from repositories accessible through your connected GitHub installations.
+                            </span>
+                        </div>
+                    )}
+                </div>
+            </div>
 
             {/* Pull Request Details Modal */}
-            {
-                selectedPR && (
+            {selectedPR && (
+                <div
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+                    onClick={() => setSelectedPR(null)}
+                >
                     <div
-                        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-                        onClick={() => setSelectedPR(null)}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="pr-modal-title"
+                        onClick={(e) => e.stopPropagation()}
+                        className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-[#111126] border border-purple-500/30 rounded-2xl shadow-2xl shadow-purple-950/40"
                     >
-                        <div
-                            role="dialog"
-                            aria-modal="true"
-                            aria-labelledby="pr-modal-title"
-                            onClick={(e) => e.stopPropagation()}
-                            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-[#111126] border border-purple-500/30 rounded-2xl shadow-2xl shadow-purple-950/40"
-                        >
-                            {/* Modal Header */}
-                            <div className="flex items-start justify-between gap-4 p-6 border-b border-purple-500/15">
-                                <div className="min-w-0">
-                                    <div className="flex items-center gap-2 text-purple-400 text-sm mb-2">
-                                        <GitPullRequest size={17} />
-                                        #{selectedPR.number}
-                                    </div>
-
-                                    <h2
-                                        id="pr-modal-title"
-                                        className="text-xl md:text-2xl font-bold text-white"
-                                    >
-                                        {selectedPR.title}
-                                    </h2>
-
-                                    <p className="text-sm text-gray-400 mt-2">
-                                        {selectedPR.repository.repository_full_name}
-                                    </p>
+                        {/* Modal Header */}
+                        <div className="flex items-start justify-between gap-4 p-6 border-b border-purple-500/15">
+                            <div className="min-w-0">
+                                <div className="flex items-center gap-2 text-purple-400 text-sm mb-2">
+                                    <GitPullRequest size={17} />
+                                    #{selectedPR.number}
                                 </div>
 
-                                <button
-                                    type="button"
-                                    onClick={() => setSelectedPR(null)}
-                                    aria-label="Close pull request details"
-                                    className="p-2 rounded-lg bg-[#202039] text-gray-400 hover:text-white hover:bg-purple-500/20 transition shrink-0"
+                                <h2
+                                    id="pr-modal-title"
+                                    className="text-xl md:text-2xl font-bold text-white"
                                 >
-                                    <X size={19} />
-                                </button>
+                                    {selectedPR.title}
+                                </h2>
+
+                                <p className="text-sm text-gray-400 mt-2">
+                                    {selectedPR.repository.repository_full_name}
+                                </p>
                             </div>
 
-                            <div className="p-6 space-y-6">
-                                {/* Status */}
-                                <div>
-                                    <p className="text-xs uppercase tracking-wider text-gray-500 mb-3">
-                                        Pull Request Status
-                                    </p>
+                            <button
+                                type="button"
+                                onClick={() => setSelectedPR(null)}
+                                aria-label="Close pull request details"
+                                className="p-2 rounded-lg bg-[#202039] text-gray-400 hover:text-white hover:bg-purple-500/20 transition shrink-0"
+                            >
+                                <X size={19} />
+                            </button>
+                        </div>
 
-                                    {(() => {
-                                        const status = getStatus(selectedPR.state);
-                                        const StatusIcon = STATUS_ICONS[status];
+                        <div className="p-6 space-y-6">
 
-                                        return (
-                                            <span className={`inline-flex items-center gap-2 text-sm px-3 py-2 rounded-lg border ${STATUS_STYLES[status]}`}>
-                                                <StatusIcon size={15} />
-                                                {status}
-                                            </span>
-                                        );
-                                    })()}
-                                </div>
+                            {/* Status */}
+                            <div>
+                                <p className="text-xs uppercase tracking-wider text-gray-500 mb-3">
+                                    Pull Request Status
+                                </p>
 
-                                {/* Description */}
-                                <div>
-                                    <h3 className="text-sm font-semibold text-white mb-2">
-                                        Description
-                                    </h3>
+                                {(() => {
+                                    const status = getStatus(selectedPR.state);
+                                    const StatusIcon = STATUS_ICONS[status];
 
-                                    <p className="text-sm text-gray-400 leading-relaxed whitespace-pre-wrap break-words">
-                                        {selectedPR.body || "No description provided."}
-                                    </p>
-                                </div>
+                                    return (
+                                        <span className={`inline-flex items-center gap-2 text-sm px-3 py-2 rounded-lg border ${STATUS_STYLES[status]}`}>
+                                            <StatusIcon size={15} />
+                                            {status}
+                                        </span>
+                                    );
+                                })()}
+                            </div>
 
-                                {/* Branch Comparison */}
-                                <div>
-                                    <h3 className="text-sm font-semibold text-white mb-3">
-                                        Branch Comparison
-                                    </h3>
+                            {/* Description */}
+                            <div>
+                                <h3 className="text-sm font-semibold text-white mb-2">
+                                    Description
+                                </h3>
 
-                                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                                        <div className="flex-1 bg-[#202039] border border-purple-500/10 rounded-xl p-4">
-                                            <p className="text-xs text-gray-500 mb-2">
-                                                Source branch
-                                            </p>
+                                <p className="text-sm text-gray-400 leading-relaxed whitespace-pre-wrap break-words">
+                                    {selectedPR.body || "No description provided."}
+                                </p>
+                            </div>
 
-                                            <div className="flex items-center gap-2 text-sm text-purple-300 break-all">
-                                                <GitBranch size={15} className="shrink-0" />
-                                                {selectedPR.source_branch}
-                                            </div>
+                            {/* Branch Comparison */}
+                            <div>
+                                <h3 className="text-sm font-semibold text-white mb-3">
+                                    Branch Comparison
+                                </h3>
+
+                                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                                    <div className="flex-1 bg-[#202039] border border-purple-500/10 rounded-xl p-4">
+                                        <p className="text-xs text-gray-500 mb-2">
+                                            Source branch
+                                        </p>
+
+                                        <div className="flex items-center gap-2 text-sm text-purple-300 break-all">
+                                            <GitBranch size={15} className="shrink-0" />
+                                            {selectedPR.source_branch}
                                         </div>
+                                    </div>
 
-                                        <span className="text-gray-500 text-center">→</span>
+                                    <span className="text-gray-500 text-center">
+                                        →
+                                    </span>
 
-                                        <div className="flex-1 bg-[#202039] border border-purple-500/10 rounded-xl p-4">
-                                            <p className="text-xs text-gray-500 mb-2">
-                                                Target branch
-                                            </p>
+                                    <div className="flex-1 bg-[#202039] border border-purple-500/10 rounded-xl p-4">
+                                        <p className="text-xs text-gray-500 mb-2">
+                                            Target branch
+                                        </p>
 
-                                            <div className="flex items-center gap-2 text-sm text-purple-300 break-all">
-                                                <GitBranch size={15} className="shrink-0" />
-                                                {selectedPR.target_branch}
-                                            </div>
+                                        <div className="flex items-center gap-2 text-sm text-purple-300 break-all">
+                                            <GitBranch size={15} className="shrink-0" />
+                                            {selectedPR.target_branch}
                                         </div>
                                     </div>
                                 </div>
+                            </div>
 
-                                {/* Author */}
-                                <div>
-                                    <h3 className="text-sm font-semibold text-white mb-3">
-                                        Author
-                                    </h3>
+                            {/* Author */}
+                            <div>
+                                <h3 className="text-sm font-semibold text-white mb-3">
+                                    Author
+                                </h3>
 
-                                    <div className="bg-[#202039] rounded-xl p-4 flex items-center gap-3">
-                                        {selectedPR.author.avatar_url ? (
-                                            <img
-                                                src={selectedPR.author.avatar_url}
-                                                alt={`${selectedPR.author.login}'s avatar`}
-                                                className="w-10 h-10 rounded-full object-cover"
-                                            />
-                                        ) : (
-                                            <div className="w-10 h-10 rounded-full bg-gradient-to-br from-purple-500 to-blue-600 flex items-center justify-center text-sm font-semibold">
-                                                {getInitials(selectedPR.author.login)}
-                                            </div>
-                                        )}
-
-                                        <div>
-                                            <p className="text-sm text-white font-medium">
-                                                {selectedPR.author.login}
-                                            </p>
-
-                                            {selectedPR.author.html_url && (
-                                                <a
-                                                    href={selectedPR.author.html_url}
-                                                    target="_blank"
-                                                    rel="noreferrer"
-                                                    onClick={(e) => e.stopPropagation()}
-                                                    className="text-xs text-purple-400 hover:text-purple-300"
-                                                >
-                                                    View GitHub profile
-                                                </a>
-                                            )}
+                                <div className="bg-[#202039] rounded-xl p-4 flex items-center gap-3">
+                                    {selectedPR.author.avatar_url ? (
+                                        <img
+                                            src={selectedPR.author.avatar_url}
+                                            alt={`${selectedPR.author.login}'s avatar`}
+                                            className="w-10 h-10 rounded-full object-cover"
+                                        />
+                                    ) : (
+                                        <div className="w-10 h-10 rounded-full bg-gradient-to-br from-purple-500 to-blue-600 flex items-center justify-center text-sm font-semibold">
+                                            {getInitials(selectedPR.author.login)}
                                         </div>
-                                    </div>
-                                </div>
+                                    )}
 
-                                {/* Activity */}
-                                <div>
-                                    <h3 className="text-sm font-semibold text-white mb-3">
-                                        Activity
-                                    </h3>
+                                    <div>
+                                        <p className="text-sm text-white font-medium">
+                                            {selectedPR.author.login}
+                                        </p>
 
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                        <div className="bg-[#202039] rounded-xl p-4">
-                                            <p className="text-xs text-gray-500 mb-2">
-                                                Created
-                                            </p>
-
-                                            <div className="flex items-center gap-2 text-sm text-gray-300">
-                                                <Clock size={15} className="text-purple-400" />
-                                                {formatDate(selectedPR.created_at)}
-                                            </div>
-                                        </div>
-
-                                        <div className="bg-[#202039] rounded-xl p-4">
-                                            <p className="text-xs text-gray-500 mb-2">
-                                                Last updated
-                                            </p>
-
-                                            <div className="flex items-center gap-2 text-sm text-gray-300">
-                                                <Clock size={15} className="text-purple-400" />
-                                                {formatDate(selectedPR.updated_at)}
-                                            </div>
-                                        </div>
-
-                                        {selectedPR.merged_at && (
-                                            <div className="bg-[#202039] rounded-xl p-4">
-                                                <p className="text-xs text-gray-500 mb-2">
-                                                    Merged at
-                                                </p>
-
-                                                <p className="text-sm text-emerald-400">
-                                                    {formatDate(selectedPR.merged_at)}
-                                                </p>
-                                            </div>
-                                        )}
-
-                                        {selectedPR.closed_at && (
-                                            <div className="bg-[#202039] rounded-xl p-4">
-                                                <p className="text-xs text-gray-500 mb-2">
-                                                    Closed at
-                                                </p>
-
-                                                <p className="text-sm text-gray-300">
-                                                    {formatDate(selectedPR.closed_at)}
-                                                </p>
-                                            </div>
+                                        {selectedPR.author.html_url && (
+                                            <a
+                                                href={selectedPR.author.html_url}
+                                                target="_blank"
+                                                rel="noreferrer"
+                                                onClick={(e) => e.stopPropagation()}
+                                                className="text-xs text-purple-400 hover:text-purple-300"
+                                            >
+                                                View GitHub profile
+                                            </a>
                                         )}
                                     </div>
                                 </div>
                             </div>
 
-                            {/* Modal Footer */}
-                            <div className="flex flex-wrap justify-end gap-3 p-5 border-t border-purple-500/15">
-                                <a
-                                    href={selectedPR.html_url}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#202039] hover:bg-purple-500/20 text-purple-300 text-sm font-medium transition"
-                                >
-                                    <ExternalLink size={15} />
-                                    Open on GitHub
-                                </a>
+                            {/* Activity */}
+                            <div>
+                                <h3 className="text-sm font-semibold text-white mb-3">
+                                    Activity
+                                </h3>
 
-                                <button
-                                    type="button"
-                                    onClick={() => setSelectedPR(null)}
-                                    className="px-5 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-sm font-medium transition"
-                                >
-                                    Close Details
-                                </button>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div className="bg-[#202039] rounded-xl p-4">
+                                        <p className="text-xs text-gray-500 mb-2">
+                                            Created
+                                        </p>
+
+                                        <div className="flex items-center gap-2 text-sm text-gray-300">
+                                            <Clock size={15} className="text-purple-400" />
+                                            {formatDate(selectedPR.created_at)}
+                                        </div>
+                                    </div>
+
+                                    <div className="bg-[#202039] rounded-xl p-4">
+                                        <p className="text-xs text-gray-500 mb-2">
+                                            Last updated
+                                        </p>
+
+                                        <div className="flex items-center gap-2 text-sm text-gray-300">
+                                            <Clock size={15} className="text-purple-400" />
+                                            {formatDate(selectedPR.updated_at)}
+                                        </div>
+                                    </div>
+
+                                    {selectedPR.merged_at && (
+                                        <div className="bg-[#202039] rounded-xl p-4">
+                                            <p className="text-xs text-gray-500 mb-2">
+                                                Merged at
+                                            </p>
+
+                                            <p className="text-sm text-emerald-400">
+                                                {formatDate(selectedPR.merged_at)}
+                                            </p>
+                                        </div>
+                                    )}
+
+                                    {selectedPR.closed_at && (
+                                        <div className="bg-[#202039] rounded-xl p-4">
+                                            <p className="text-xs text-gray-500 mb-2">
+                                                Closed at
+                                            </p>
+
+                                            <p className="text-sm text-gray-300">
+                                                {formatDate(selectedPR.closed_at)}
+                                            </p>
+                                        </div>
+                                    )}
+                                </div>
                             </div>
                         </div>
+
+                        {/* Modal Footer */}
+                        <div className="flex flex-wrap justify-end gap-3 p-5 border-t border-purple-500/15">
+                            <a
+                                href={selectedPR.html_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#202039] hover:bg-purple-500/20 text-purple-300 text-sm font-medium transition"
+                            >
+                                <ExternalLink size={15} />
+                                Open on GitHub
+                            </a>
+
+                            <button
+                                type="button"
+                                onClick={() => setSelectedPR(null)}
+                                className="px-5 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-sm font-medium transition"
+                            >
+                                Close Details
+                            </button>
+                        </div>
                     </div>
-                )
-            }
-        </AppLayout >
+                </div>
+            )}
+        </AppLayout>
     );
 }
 
