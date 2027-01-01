@@ -13,7 +13,7 @@ from app.core.analysis_config import (
     AnalysisConfig,
     analysis_config_from_settings,
 )
-from app.core.config import Settings
+from app.core.config import MAX_ANALYSIS_PROVIDER_RETRIES, Settings
 from app.schemas.analysis import ProviderFindingsEnvelope
 from app.services.ai_provider import NoopProvider
 
@@ -37,6 +37,7 @@ def test_noop_remains_default_without_groq_key() -> None:
     assert DEFAULT_GROQ_MODEL == "openai/gpt-oss-120b"
     assert settings.ANALYSIS_PROVIDER_TIMEOUT_SECONDS == 20
     assert settings.ANALYSIS_PROVIDER_MAX_RETRIES == 2
+    assert MAX_ANALYSIS_PROVIDER_RETRIES == 5
     assert APPROVED_PROVIDERS == frozenset({"noop", "groq"})
     assert GROQ_API_BASE_URL == "https://api.groq.com/openai/v1"
 
@@ -124,17 +125,34 @@ def test_invalid_provider_retries_rejected(value: object) -> None:
         AIProviderConfig(max_retries=value)  # type: ignore[arg-type]
 
 
-def test_valid_provider_timeout_and_retry_boundaries_accepted() -> None:
+@pytest.mark.parametrize("retries", [0, 2, MAX_ANALYSIS_PROVIDER_RETRIES])
+def test_valid_provider_timeout_and_retry_boundaries_accepted(retries: int) -> None:
     settings = _settings(
         ANALYSIS_PROVIDER_TIMEOUT_SECONDS="1",
-        ANALYSIS_PROVIDER_MAX_RETRIES="0",
+        ANALYSIS_PROVIDER_MAX_RETRIES=str(retries),
     )
     assert settings.ANALYSIS_PROVIDER_TIMEOUT_SECONDS == 1
-    assert settings.ANALYSIS_PROVIDER_MAX_RETRIES == 0
+    assert settings.ANALYSIS_PROVIDER_MAX_RETRIES == retries
 
     config = analysis_config_from_settings(settings)
     assert config.ai.timeout_seconds == 1
-    assert config.ai.max_retries == 0
+    assert config.ai.max_retries == retries
+
+    direct = AIProviderConfig(max_retries=retries)
+    assert direct.max_retries == retries
+
+
+@pytest.mark.parametrize("retries", [MAX_ANALYSIS_PROVIDER_RETRIES + 1, 100, 10**9])
+def test_provider_max_retries_upper_bound_rejected(retries: int) -> None:
+    with pytest.raises(ValidationError, match="ANALYSIS_PROVIDER_MAX_RETRIES"):
+        _settings(ANALYSIS_PROVIDER_MAX_RETRIES=retries)
+    with pytest.raises(ValueError, match="max_retries cannot exceed"):
+        AIProviderConfig(max_retries=retries)
+
+
+def test_settings_rejects_string_retries_above_bound() -> None:
+    with pytest.raises(ValidationError, match="ANALYSIS_PROVIDER_MAX_RETRIES"):
+        _settings(ANALYSIS_PROVIDER_MAX_RETRIES=str(MAX_ANALYSIS_PROVIDER_RETRIES + 1))
 
 
 def test_api_key_masked_in_representations_and_public_serialization() -> None:

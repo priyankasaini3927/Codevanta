@@ -12,6 +12,8 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 ENV_FILE_PATH = BACKEND_DIR / ".env"
 MAX_ANALYSIS_TOOL_CONCURRENCY = 8
+# Hard upper bound on retries after the initial Groq inference request.
+MAX_ANALYSIS_PROVIDER_RETRIES = 5
 
 
 class Settings(BaseSettings):
@@ -376,6 +378,12 @@ class Settings(BaseSettings):
 
         if self.ANALYSIS_PROVIDER_MAX_RETRIES < 0:
             raise ValueError("ANALYSIS_PROVIDER_MAX_RETRIES must not be negative")
+
+        if self.ANALYSIS_PROVIDER_MAX_RETRIES > MAX_ANALYSIS_PROVIDER_RETRIES:
+            raise ValueError(
+                "ANALYSIS_PROVIDER_MAX_RETRIES cannot exceed "
+                f"{MAX_ANALYSIS_PROVIDER_RETRIES}"
+            )
 
         if self.ANALYSIS_PROVIDER == "groq" and (
             not isinstance(self.ANALYSIS_GROQ_API_KEY, SecretStr)

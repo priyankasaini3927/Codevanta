@@ -7,7 +7,11 @@ from dataclasses import dataclass
 
 from pydantic import SecretStr
 
-from app.core.config import MAX_ANALYSIS_TOOL_CONCURRENCY, Settings
+from app.core.config import (
+    MAX_ANALYSIS_PROVIDER_RETRIES,
+    MAX_ANALYSIS_TOOL_CONCURRENCY,
+    Settings,
+)
 
 APPROVED_RUFF_SELECT = "E4,E7,E9,F,B,S"
 APPROVED_PROVIDER = "noop"
@@ -140,6 +144,11 @@ class AIProviderConfig:
 
         if self.max_retries < 0:
             raise ValueError("max_retries must not be negative")
+
+        if self.max_retries > MAX_ANALYSIS_PROVIDER_RETRIES:
+            raise ValueError(
+                f"max_retries cannot exceed {MAX_ANALYSIS_PROVIDER_RETRIES}"
+            )
 
         _require_positive_int("max_concurrency", self.max_concurrency)
 
