@@ -35,29 +35,42 @@ const STATUS_ICONS = {
 };
 
 function formatDate(date) {
-    if (!date) return "Not available";
+    if (!date) return "Unknown";
 
     const parsedDate = new Date(date);
 
-    if (Number.isNaN(parsedDate.getTime())) return "Not available";
+    if (Number.isNaN(parsedDate.getTime())) {
+        return "Unknown";
+    }
 
     return parsedDate.toLocaleString(undefined, {
-        dateStyle: "medium",
-        timeStyle: "short",
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
     });
 }
 
 function formatRelativeTime(date) {
-    if (!date) return "Unknown activity";
+    if (!date) return "Unknown";
 
-    const timestamp = new Date(date).getTime();
+    const parsedDate = new Date(date);
 
-    if (Number.isNaN(timestamp)) return "Unknown activity";
+    if (Number.isNaN(parsedDate.getTime())) {
+        return "Unknown";
+    }
 
-    const difference = Date.now() - timestamp;
-    const minutes = Math.floor(difference / 60000);
+    const seconds = Math.floor(
+        (Date.now() - parsedDate.getTime()) / 1000
+    );
 
-    if (minutes < 1) return "Just now";
+    if (seconds < 60) {
+        return "Just now";
+    }
+
+    const minutes = Math.floor(seconds / 60);
+
     if (minutes < 60) {
         return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
     }
@@ -78,7 +91,9 @@ function formatRelativeTime(date) {
 }
 
 function getStatus(state) {
-    return state.charAt(0).toUpperCase() + state.slice(1);
+    if (!state) return "Closed";
+
+    return state.charAt(0).toUpperCase() + state.slice(1).toLowerCase();
 }
 
 function getInitials(login) {
@@ -91,6 +106,8 @@ function PullRequests() {
         open: 0,
         merged: 0,
         closed: 0,
+        has_partial_failures: false,
+        failed_repositories: [],
         pull_requests: [],
     });
 
@@ -116,7 +133,19 @@ function PullRequests() {
                 }
 
                 if (!cancelled) {
-                    setDashboard(response.data.data);
+                    setDashboard({
+                        total: response.data.data.total ?? 0,
+                        open: response.data.data.open ?? 0,
+                        merged: response.data.data.merged ?? 0,
+                        closed: response.data.data.closed ?? 0,
+                        has_partial_failures:
+                            response.data.data.has_partial_failures ?? false,
+                        failed_repositories:
+                            response.data.data.failed_repositories ?? [],
+                        pull_requests:
+                            response.data.data.pull_requests ?? [],
+                    });
+
                     setError("");
                 }
             })
@@ -157,7 +186,18 @@ function PullRequests() {
                 );
             }
 
-            setDashboard(response.data.data);
+            setDashboard({
+                total: response.data.data.total ?? 0,
+                open: response.data.data.open ?? 0,
+                merged: response.data.data.merged ?? 0,
+                closed: response.data.data.closed ?? 0,
+                has_partial_failures:
+                    response.data.data.has_partial_failures ?? false,
+                failed_repositories:
+                    response.data.data.failed_repositories ?? [],
+                pull_requests:
+                    response.data.data.pull_requests ?? [],
+            });
         } catch (err) {
             console.error("Failed to fetch pull requests:", err);
 
@@ -181,8 +221,8 @@ function PullRequests() {
             "All",
             ...new Set(
                 pullRequests.map(
-                    (pr) => pr.repository.repository_full_name
-                )
+                    (pr) => pr.repository?.repository_full_name
+                ).filter(Boolean)
             ),
         ],
         [pullRequests]
@@ -196,8 +236,8 @@ function PullRequests() {
                 const searchableText = [
                     pr.number,
                     pr.title,
-                    pr.author.login,
-                    pr.repository.repository_full_name,
+                    pr.author?.login,
+                    pr.repository?.repository_full_name,
                     pr.source_branch,
                     pr.target_branch,
                     pr.body || "",
@@ -212,13 +252,13 @@ function PullRequests() {
                     activeFilter === "All" || status === activeFilter;
                 const matchesRepo =
                     selectedRepo === "All" ||
-                    pr.repository.repository_full_name === selectedRepo;
+                    pr.repository?.repository_full_name === selectedRepo;
 
                 return matchesSearch && matchesStatus && matchesRepo;
             })
             .sort((a, b) => {
-                const first = new Date(a.updated_at).getTime();
-                const second = new Date(b.updated_at).getTime();
+                const first = new Date(a.updated_at).getTime() || 0;
+                const second = new Date(b.updated_at).getTime() || 0;
 
                 return sortOrder === "newest"
                     ? second - first
@@ -329,8 +369,8 @@ function PullRequests() {
                                     aria-pressed={isActive}
                                     disabled={loading || Boolean(error)}
                                     className={`text-left bg-[#111126] border rounded-2xl p-5 transition hover:border-purple-500/50 hover:bg-[#17152f] disabled:opacity-50 ${isActive
-                                        ? "border-purple-500/60 shadow-lg shadow-purple-900/20"
-                                        : "border-purple-500/15"
+                                            ? "border-purple-500/60 shadow-lg shadow-purple-900/20"
+                                            : "border-purple-500/15"
                                         }`}
                                 >
                                     <div className="flex items-center justify-between mb-5">
@@ -413,8 +453,8 @@ function PullRequests() {
                                         onClick={() => setActiveFilter(filter)}
                                         aria-pressed={activeFilter === filter}
                                         className={`px-4 py-2 rounded-lg text-sm transition ${activeFilter === filter
-                                            ? "bg-purple-600 text-white shadow-lg shadow-purple-900/30"
-                                            : "bg-[#1A1A32] text-gray-400 hover:text-white hover:bg-[#252541]"
+                                                ? "bg-purple-600 text-white shadow-lg shadow-purple-900/30"
+                                                : "bg-[#1A1A32] text-gray-400 hover:text-white hover:bg-[#252541]"
                                             }`}
                                     >
                                         {filter}
@@ -473,6 +513,50 @@ function PullRequests() {
                             </div>
                         </div>
 
+                        {/* Repository Failure Warning */}
+                        {!loading &&
+                            !error &&
+                            dashboard.failed_repositories?.length > 0 && (
+                                <div className="mx-5 mt-5 p-4 rounded-xl bg-yellow-500/10 border border-yellow-500/30">
+                                    <div className="flex items-start gap-3">
+                                        <XCircle
+                                            size={20}
+                                            className="text-yellow-400 shrink-0 mt-0.5"
+                                        />
+
+                                        <div className="min-w-0">
+                                            <h3 className="text-sm font-semibold text-yellow-300">
+                                                Some repositories could not be loaded
+                                            </h3>
+
+                                            <p className="text-sm text-yellow-200/80 mt-1">
+                                                Pull request data may be incomplete. Failed repositories:
+                                            </p>
+
+                                            <ul className="mt-2 space-y-1">
+                                                {dashboard.failed_repositories.map((repo) => (
+                                                    <li
+                                                        key={repo}
+                                                        className="text-xs text-yellow-200 break-all"
+                                                    >
+                                                        • {repo}
+                                                    </li>
+                                                ))}
+                                            </ul>
+
+                                            <button
+                                                type="button"
+                                                onClick={fetchPullRequests}
+                                                disabled={loading}
+                                                className="mt-3 text-xs font-semibold text-yellow-300 hover:text-yellow-200 disabled:opacity-50"
+                                            >
+                                                Retry loading
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
                         {/* Loading */}
                         {loading && (
                             <div className="py-16 text-center">
@@ -524,7 +608,8 @@ function PullRequests() {
                                 {filteredRequests.length > 0 ? (
                                     filteredRequests.map((pr) => {
                                         const status = getStatus(pr.state);
-                                        const StatusIcon = STATUS_ICONS[status];
+                                        const StatusIcon =
+                                            STATUS_ICONS[status] || CircleDot;
 
                                         return (
                                             <button
@@ -592,7 +677,7 @@ function PullRequests() {
 
                                                             {/* Status */}
                                                             <div className="flex flex-wrap items-center gap-3 mt-4">
-                                                                <span className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md border ${STATUS_STYLES[status]}`}>
+                                                                <span className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md border ${STATUS_STYLES[status] || STATUS_STYLES.Closed}`}>
                                                                     <StatusIcon size={13} />
                                                                     {status}
                                                                 </span>
@@ -612,7 +697,7 @@ function PullRequests() {
                                                             </p>
 
                                                             <div className="flex items-center justify-end gap-2">
-                                                                {pr.author.avatar_url ? (
+                                                                {pr.author?.avatar_url ? (
                                                                     <img
                                                                         src={pr.author.avatar_url}
                                                                         alt={`${pr.author.login}'s avatar`}
@@ -620,12 +705,12 @@ function PullRequests() {
                                                                     />
                                                                 ) : (
                                                                     <div className="w-7 h-7 rounded-full bg-gradient-to-br from-purple-500 to-blue-600 flex items-center justify-center text-xs font-semibold">
-                                                                        {getInitials(pr.author.login)}
+                                                                        {getInitials(pr.author?.login)}
                                                                     </div>
                                                                 )}
 
                                                                 <span className="text-xs text-gray-400">
-                                                                    {pr.author.login}
+                                                                    {pr.author?.login || "Unknown"}
                                                                 </span>
                                                             </div>
                                                         </div>
@@ -648,13 +733,17 @@ function PullRequests() {
 
                                         <h3 className="text-lg font-semibold">
                                             {pullRequests.length === 0
-                                                ? "No pull requests yet"
+                                                ? dashboard.failed_repositories?.length > 0
+                                                    ? "Unable to load pull requests"
+                                                    : "No pull requests yet"
                                                 : "No pull requests found"}
                                         </h3>
 
                                         <p className="text-sm text-gray-500 mt-2">
                                             {pullRequests.length === 0
-                                                ? "No pull requests were found in your accessible repositories."
+                                                ? dashboard.failed_repositories?.length > 0
+                                                    ? "All repository requests failed. Check the failed repositories above and try again."
+                                                    : "No pull requests were found in your accessible repositories."
                                                 : "Try changing your search or filter."}
                                         </p>
 
@@ -667,6 +756,18 @@ function PullRequests() {
                                                 Clear filters
                                             </button>
                                         )}
+
+                                        {pullRequests.length === 0 &&
+                                            dashboard.failed_repositories?.length > 0 && (
+                                                <button
+                                                    type="button"
+                                                    onClick={fetchPullRequests}
+                                                    className="mt-5 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-sm transition"
+                                                >
+                                                    <RefreshCw size={15} />
+                                                    Retry
+                                                </button>
+                                            )}
                                     </div>
                                 )}
                             </div>
@@ -749,10 +850,11 @@ function PullRequests() {
 
                                 {(() => {
                                     const status = getStatus(selectedPR.state);
-                                    const StatusIcon = STATUS_ICONS[status];
+                                    const StatusIcon =
+                                        STATUS_ICONS[status] || CircleDot;
 
                                     return (
-                                        <span className={`inline-flex items-center gap-2 text-sm px-3 py-2 rounded-lg border ${STATUS_STYLES[status]}`}>
+                                        <span className={`inline-flex items-center gap-2 text-sm px-3 py-2 rounded-lg border ${STATUS_STYLES[status] || STATUS_STYLES.Closed}`}>
                                             <StatusIcon size={15} />
                                             {status}
                                         </span>
@@ -813,7 +915,7 @@ function PullRequests() {
                                 </h3>
 
                                 <div className="bg-[#202039] rounded-xl p-4 flex items-center gap-3">
-                                    {selectedPR.author.avatar_url ? (
+                                    {selectedPR.author?.avatar_url ? (
                                         <img
                                             src={selectedPR.author.avatar_url}
                                             alt={`${selectedPR.author.login}'s avatar`}
@@ -821,16 +923,16 @@ function PullRequests() {
                                         />
                                     ) : (
                                         <div className="w-10 h-10 rounded-full bg-gradient-to-br from-purple-500 to-blue-600 flex items-center justify-center text-sm font-semibold">
-                                            {getInitials(selectedPR.author.login)}
+                                            {getInitials(selectedPR.author?.login)}
                                         </div>
                                     )}
 
                                     <div>
                                         <p className="text-sm text-white font-medium">
-                                            {selectedPR.author.login}
+                                            {selectedPR.author?.login || "Unknown"}
                                         </p>
 
-                                        {selectedPR.author.html_url && (
+                                        {selectedPR.author?.html_url && (
                                             <a
                                                 href={selectedPR.author.html_url}
                                                 target="_blank"

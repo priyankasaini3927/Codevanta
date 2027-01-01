@@ -45,4 +45,6 @@ class PullRequestsDashboardResponse(BaseModel):
     open: int
     merged: int
     closed: int
+    has_partial_failures: bool = False
+    failed_repositories: list[str] = Field(default_factory=list)
     pull_requests: list[GitHubPullRequestResponse] = Field(default_factory=list)

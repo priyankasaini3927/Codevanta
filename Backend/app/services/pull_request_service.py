@@ -58,6 +58,7 @@ class PullRequestService:
         ).all()
 
         pull_requests: list[GitHubPullRequestResponse] = []
+        failed_repositories: list[str] = []
 
         for repository, installation in accessible_repositories:
             path = f"/repos/{quote(repository.full_name, safe='/')}/pulls"
@@ -70,6 +71,7 @@ class PullRequestService:
                 )
             except GitHubAppProviderError as exc:
                 # A failure in one repository must not break the entire dashboard.
+                failed_repositories.append(repository.full_name)
                 logger.warning(
                     "Skipping pull request fetch for repository %s (%s)",
                     repository.full_name,
@@ -100,6 +102,9 @@ class PullRequestService:
             open=sum(pr.state == "open" for pr in pull_requests),
             merged=sum(pr.state == "merged" for pr in pull_requests),
             closed=sum(pr.state == "closed" for pr in pull_requests),
+            has_partial_failures=bool(failed_repositories),
+            failed_repositories=failed_repositories,
+
             pull_requests=pull_requests,
         )
 

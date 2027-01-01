@@ -243,6 +243,8 @@ def test_pull_requests_dashboard_returns_real_github_data(api_client, fake_githu
 
     assert envelope["success"] is True
     data = envelope["data"]
+    assert data["has_partial_failures"] is False
+    assert data["failed_repositories"] == []
 
     assert data["total"] == 3
     assert data["open"] == 1
@@ -359,6 +361,8 @@ def test_pull_requests_dashboard_continues_when_one_repository_fails(
 
     assert response.status_code == 200, response.text
     data = response.json()["data"]
+    assert data["has_partial_failures"] is True
+    assert data["failed_repositories"] == ["octo/demo"]
 
     assert data["total"] == 1
     assert data["open"] == 1
@@ -394,6 +398,11 @@ def test_pull_requests_dashboard_returns_empty_result_when_all_repositories_fail
 
     assert response.status_code == 200, response.text
     data = response.json()["data"]
+    assert data["has_partial_failures"] is True
+    assert set(data["failed_repositories"]) == {
+      "octo/demo",
+      "octo/second",
+    }
 
     assert data["total"] == 0
     assert data["open"] == 0
