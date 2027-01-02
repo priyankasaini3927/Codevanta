@@ -104,6 +104,15 @@ def validate_recovery_request(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ExpiredLeaseCandidate:
+    """Read-only identity snapshot for one expired running executable lease."""
+
+    job_id: str
+    job_type: str
+    lease_token: str
+
+
 def _validated_request(request: ValidatedRecoveryRequest) -> ValidatedRecoveryRequest:
     """Re-run shared validators so a forged DTO cannot bypass validation."""
     if not isinstance(request, ValidatedRecoveryRequest):
@@ -181,6 +190,50 @@ def _stored_status_statement(job_id: str):
     return select(_TABLE.c.status).where(_TABLE.c.id == job_id)
 
 
+def discover_expired_executable_leases(
+    db: Session,
+    *,
+    now: datetime,
+) -> list[ExpiredLeaseCandidate]:
+    """Return expired running executable lease identities in deterministic order.
+
+    This helper is read-only. It never mutates job state and never claims or
+    recovers a row. The caller owns the surrounding transaction, if any.
+    """
+    validated_now = _validate_second_precision_utc_datetime(now, name="now")
+    stmt = (
+        select(_TABLE.c.id, _TABLE.c.job_type, _TABLE.c.lease_token)
+        .where(
+            _TABLE.c.job_kind == JOB_KIND_EXECUTABLE,
+            _TABLE.c.job_type.in_(_EXECUTABLE_TYPES_SQL),
+            _TABLE.c.status == JOB_STATUS_RUNNING,
+            _TABLE.c.lease_token.is_not(None),
+            _TABLE.c.lease_expires_at.is_not(None),
+            _TABLE.c.lease_expires_at <= validated_now,
+        )
+        .order_by(_TABLE.c.lease_expires_at.asc(), _TABLE.c.id.asc())
+    )
+
+    with db.no_autoflush:
+        rows = db.execute(stmt).all()
+
+    candidates: list[ExpiredLeaseCandidate] = []
+    for row in rows:
+        lease_token = row.lease_token
+        if not isinstance(lease_token, str) or not lease_token:
+            # Defensive: the SQL predicate already excludes NULL; malformed values
+            # are ignored so a scan cannot fabricate a recovery request.
+            continue
+        candidates.append(
+            ExpiredLeaseCandidate(
+                job_id=row.id,
+                job_type=row.job_type,
+                lease_token=lease_token,
+            )
+        )
+    return candidates
+
+
 def recover_expired_executable_job(
     db: Session,
     request: ValidatedRecoveryRequest,
@@ -208,7 +261,9 @@ def recover_expired_executable_job(
 
 
 __all__ = [
+    "ExpiredLeaseCandidate",
     "ValidatedRecoveryRequest",
+    "discover_expired_executable_leases",
     "recover_expired_executable_job",
     "validate_recovery_request",
 ]

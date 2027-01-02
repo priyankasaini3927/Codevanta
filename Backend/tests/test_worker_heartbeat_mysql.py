@@ -15,11 +15,22 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import event, select, update
+from sqlalchemy import event, select, text, update
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.config import Settings
 from app.core.job_lifecycle import JOB_KIND_EXECUTABLE, JOB_STATUS_RUNNING
+from app.database.connection import (
+    MYSQL_UTC_TIME_ZONE,
+    create_heartbeat_engine,
+    create_worker_engine,
+    set_mysql_session_utc,
+)
+from app.database.session import (
+    create_heartbeat_session_factory,
+    create_worker_session_factory,
+)
 from app.models.job import Job
 from app.worker.errors import LeaseLostError
 from app.worker.heartbeat_service import heartbeat_executable_job
@@ -305,3 +316,36 @@ def test_heartbeat_mysql_stale_worker_loses_to_concurrent_owner_change(
     assert after["lease_token"] == NEWER_TOKEN
     assert after["lease_expires_at"] == NEWER_EXPIRY
     assert after["worker_heartbeat_at"] is None
+
+
+def test_isolated_worker_and_heartbeat_engines_use_utc_on_mysql() -> None:
+    """Opt-in MySQL coverage for UTC listener and heartbeat-engine isolation."""
+    url = mysql_scratch_url(allowed_prefixes=(HEARTBEAT_DB_PREFIX,))
+    settings = Settings(DATABASE_URL=url)
+    worker_engine = create_worker_engine(settings, url=url)
+    heartbeat_engine = create_heartbeat_engine(settings, url=url)
+    try:
+        assert event.contains(worker_engine, "connect", set_mysql_session_utc)
+        assert event.contains(heartbeat_engine, "connect", set_mysql_session_utc)
+        for engine in (worker_engine, heartbeat_engine):
+            with engine.connect() as connection:
+                assert (
+                    connection.execute(text("SELECT @@session.time_zone")).scalar()
+                    == MYSQL_UTC_TIME_ZONE
+                )
+
+        reset_scratch_database(worker_engine)
+        Job.__table__.create(worker_engine)
+        job_id = "10000000-0000-4000-8000-000000000099"
+        with create_worker_session_factory(worker_engine)() as session, session.begin():
+            session.add(
+                _make_job(job_id=job_id, lease_expires_at=NOW + timedelta(seconds=60))
+            )
+        with create_heartbeat_session_factory(heartbeat_engine)() as session, session.begin():
+            assert heartbeat_executable_job(session, _request(job_id=job_id)) == NEW_EXPIRY
+        state = _fresh_row_state(worker_engine, job_id)
+        assert state is not None
+        assert state["lease_expires_at"] == NEW_EXPIRY
+    finally:
+        worker_engine.dispose()
+        heartbeat_engine.dispose()
