@@ -4,7 +4,7 @@
 
 This document defines the contract for discovering pending executable jobs.
 
-Executable-job discovery is implemented in `app/worker/discovery.py` as a read-only query. Atomic claiming, lease acquisition/renewal, retry scheduling, reaper/recovery, worker loop, and dispatch remain unimplemented.
+Executable-job discovery is implemented in `app/worker/discovery.py` as a read-only query. The broader worker lifecycle now includes implemented atomic conditional-UPDATE claiming (with eligibility revalidation and lease acquisition), lease-token fencing for completion and failure, worker polling/runtime handler dispatch, and graceful shutdown coordination. Heartbeat renewal and expired-lease recovery exist as separate services but are not wired into `WorkerRuntime`; retry backoff scheduling remains unimplemented.
 
 The authoritative lifecycle definitions remain in `app/core/job_lifecycle.py`. Database-level job invariants remain in `app/models/job.py` and the job migrations. This document does not introduce new lifecycle constants.
 
@@ -109,4 +109,19 @@ The implemented discovery query:
 - Performs read-only pending executable-job selection.
 - Supports optional filtering by registered executable job type.
 
-Atomic claiming, lease acquisition/renewal, retry scheduling, reaper/recovery, and worker dispatch remain unimplemented.
+Implemented worker capabilities (separate from discovery's read-only boundary):
+
+- Atomic conditional-UPDATE claiming with eligibility revalidation and lease acquisition during claim (`app/worker/claim.py`, `app/worker/claim_service.py`).
+- Lease-token fencing for completion and failure transitions (`app/worker/lease_predicates.py`, `app/worker/completion_service.py`, `app/worker/failure_service.py`, `app/worker/runtime.py`).
+- Worker polling/runtime, handler dispatch, bootstrap/entrypoint wiring, and graceful shutdown coordination (`app/worker/runtime.py`, `app/worker/bootstrap.py`, `app/worker/__main__.py`, `app/worker/shutdown.py`).
+
+Implemented but not integrated into `WorkerRuntime`:
+
+- Heartbeat renewal service (`app/worker/heartbeat_service.py`).
+- Expired-lease recovery/reaper service (`app/worker/recovery_service.py`).
+
+Not implemented:
+
+- Retry backoff scheduling.
+
+Manual requeue support remains distinct from the still-absent automatic-retry field-reset helper.

@@ -1,5 +1,21 @@
 ﻿# Codevanta Worker Implementation Gap Analysis
 
+> **Historical / Superseded Notice**
+>
+> This document records a **pre-implementation historical audit** and is **not an authoritative description of the current implementation**. Subsequent implementation work introduced the worker runtime, discovery and CAS claiming, handler registry and dispatch, lease-token fencing, executable handlers (`repo_snapshot_sync` and `analysis_run`), the analysis status API, and associated tests.
+>
+> For current architecture details, see [analysis-run-handler-contract.md](analysis-run-handler-contract.md) and [ADR-008-analysis-run-lifecycle.md](ADR-008-analysis-run-lifecycle.md).
+>
+> Remaining operational gaps:
+>
+> - The recovery/reaper service and heartbeat renewal are not wired into the runtime loop.
+> - Retry backoff is not implemented.
+> - Handler timeout is best-effort and cannot forcibly terminate a Python thread.
+> - A generic jobs API and a dedicated paginated findings API are absent.
+> - A metrics backend and multi-worker coordination remain outside the current MVP scope.
+>
+> The original historical findings and recommendations below are intentionally preserved unchanged for audit provenance.
+
 ## 1. Executive Summary
 
 **VERIFIED FACTS**

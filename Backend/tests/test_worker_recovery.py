@@ -878,3 +878,149 @@ def test_mysql_compilation_uses_binary_collation_for_lease_token() -> None:
 
     assert MYSQL_BINARY_COLLATION in sql
     assert f"jobs.lease_token collate {MYSQL_BINARY_COLLATION} =" in sql
+
+
+# --- Read-only expired lease candidate discovery ---
+
+
+def test_discover_expired_executable_leases_filters_and_orders(db: Session) -> None:
+    from app.worker.recovery_service import (
+        ExpiredLeaseCandidate,
+        discover_expired_executable_leases,
+    )
+
+    later_id = "10000000-0000-4000-8000-000000000002"
+    earlier_id = "10000000-0000-4000-8000-000000000003"
+    boundary_id = "10000000-0000-4000-8000-000000000004"
+    live_id = "10000000-0000-4000-8000-000000000005"
+    null_token_id = "10000000-0000-4000-8000-000000000006"
+    null_expiry_id = "10000000-0000-4000-8000-000000000007"
+    marker_id = "10000000-0000-4000-8000-000000000008"
+    queued_id = "10000000-0000-4000-8000-000000000009"
+
+    _seed(db, _make_job(job_id=later_id, lease_expires_at=NOW - timedelta(seconds=1)))
+    _seed(db, _make_job(job_id=earlier_id, lease_expires_at=NOW - timedelta(minutes=5)))
+    _seed(db, _make_job(job_id=boundary_id, lease_expires_at=NOW))
+    _seed(db, _make_job(job_id=live_id, lease_expires_at=NOW + timedelta(seconds=1)))
+    _seed(
+        db,
+        _make_job(
+            job_id=null_token_id,
+            lease_token=None,
+            lease_expires_at=NOW - timedelta(minutes=10),
+        ),
+    )
+    _seed(db, _make_job(job_id=null_expiry_id, lease_expires_at=None))
+    _seed(
+        db,
+        _make_job(
+            job_id=marker_id,
+            job_kind=JOB_KIND_MARKER,
+            job_type=MARKER_JOB_TYPE_GITHUB_WEBHOOK_DELIVERY,
+            status=JOB_STATUS_COMPLETED,
+            lease_expires_at=NOW - timedelta(minutes=10),
+        ),
+    )
+    _seed(
+        db,
+        _make_job(
+            job_id=queued_id,
+            status=JOB_STATUS_QUEUED,
+            lease_expires_at=NOW - timedelta(minutes=10),
+        ),
+    )
+
+    candidates = discover_expired_executable_leases(db, now=NOW)
+
+    assert candidates == [
+        ExpiredLeaseCandidate(
+            job_id=earlier_id,
+            job_type="repo_snapshot_sync",
+            lease_token=LEASE_TOKEN,
+        ),
+        ExpiredLeaseCandidate(
+            job_id=later_id,
+            job_type="repo_snapshot_sync",
+            lease_token=LEASE_TOKEN,
+        ),
+        ExpiredLeaseCandidate(
+            job_id=boundary_id,
+            job_type="repo_snapshot_sync",
+            lease_token=LEASE_TOKEN,
+        ),
+    ]
+
+
+def test_discover_expired_executable_leases_is_read_only_and_respects_caller_tx(
+    db: Session, engine
+) -> None:
+    from app.worker.recovery_service import discover_expired_executable_leases
+
+    job_id = _request().job_id
+    _seed(db, _make_job(job_id=job_id))
+    before = _row_state(db, job_id)
+
+    pending_id = "10000000-0000-4000-8000-000000000099"
+    db.add(_make_job(job_id=pending_id, lease_expires_at=NOW + timedelta(hours=1)))
+    assert pending_id in {obj.id for obj in db.new}
+
+    executed: list[str] = []
+
+    def _before_cursor_execute(_conn, _cursor, statement, *_args, **_kwargs):
+        executed.append(statement.lstrip().split(None, 1)[0].upper())
+
+    event.listen(engine, "before_cursor_execute", _before_cursor_execute)
+    try:
+        with (
+            patch.object(db, "commit", side_effect=AssertionError("commit called")),
+            patch.object(db, "rollback", side_effect=AssertionError("rollback called")),
+            patch.object(db, "flush", side_effect=AssertionError("flush called")),
+            patch.object(db, "close", side_effect=AssertionError("close called")),
+        ):
+            candidates = discover_expired_executable_leases(db, now=NOW)
+    finally:
+        event.remove(engine, "before_cursor_execute", _before_cursor_execute)
+
+    assert [c.job_id for c in candidates] == [job_id]
+    assert executed == ["SELECT"]
+    assert pending_id in {obj.id for obj in db.new}
+    assert _row_state(db, job_id) == before
+    db.rollback()
+    assert _row_state(db, job_id) == before
+
+
+def test_discover_expired_executable_leases_validates_now(db: Session) -> None:
+    from app.worker.recovery_service import discover_expired_executable_leases
+
+    with pytest.raises(ValueError, match="second precision"):
+        discover_expired_executable_leases(db, now=NOW + timedelta(microseconds=1))
+    with pytest.raises(ValueError, match="naive UTC datetime"):
+        discover_expired_executable_leases(db, now=NOW.replace(tzinfo=UTC))
+    with pytest.raises(ValueError):
+        discover_expired_executable_leases(db, now="2026-01-01 12:00:00")  # type: ignore[arg-type]
+
+    assert discover_expired_executable_leases(db, now=NOW) == []
+
+
+def test_discover_expired_executable_leases_skips_blank_token() -> None:
+    from app.worker.recovery_service import discover_expired_executable_leases
+
+    class _Result:
+        @staticmethod
+        def all():
+            return [SimpleNamespace(lease_token="")]
+
+    class _NoAutoflush:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *_args):
+            return False
+
+    class _FakeSession:
+        no_autoflush = _NoAutoflush()
+
+        def execute(self, _statement):
+            return _Result()
+
+    assert discover_expired_executable_leases(_FakeSession(), now=NOW) == []  # type: ignore[arg-type]

@@ -7,7 +7,7 @@ The `Job` model represents persisted coordination records and executable backgro
 It supports two distinct job categories:
 
 - `marker`: idempotency or coordination records used by existing application workflows.
-- `executable`: jobs eligible for execution by the future background worker.
+- `executable`: jobs eligible for background worker execution.
 
 The model is defined in `app/models/job.py`.
 
@@ -67,13 +67,18 @@ Executable jobs have the following ownership and execution fields:
 | `lease_token` | Optional UUID fencing token identifying the current claim owner. |
 | `lease_expires_at` | Optional lease expiry timestamp. |
 | `started_at` | Optional execution start timestamp. |
-| `worker_heartbeat_at` | Reserved heartbeat timestamp field. |
+| `worker_heartbeat_at` | Optional heartbeat timestamp written by the heartbeat renewal service when invoked and cleared by terminal persistence, recovery, and manual requeue. It is not authoritative for lease ownership or liveness; `lease_token` and `lease_expires_at` remain authoritative. |
 
-Future executable worker code must use `lease_token` and `lease_expires_at` as its authoritative ownership mechanism.
+`lease_token` and `lease_expires_at` are the authoritative ownership and fencing mechanism for executable jobs.
+
+Implemented worker behavior uses these fields as follows:
+
+- Atomic claiming acquires ownership by transitioning an eligible job to `running`, generating a lease token, and setting lease/attempt timestamps.
+- Terminal persistence paths (completion/failure) verify lease ownership via the lease token before writing terminal state.
+
+Heartbeat renewal and expired-lease recovery/reaper services exist, but they are not wired into `WorkerRuntime`. They must follow the same lease/fencing and attempt-budget rules when used.
 
 The legacy `locked_at` and `locked_by` fields belong to historical marker workflows. They must not be used as the ownership mechanism for executable jobs.
-
-The model currently defines no heartbeat writer, lease renewal service, claim operation, or abandoned-job reaper.
 
 ## Idempotency
 
@@ -104,20 +109,27 @@ Worker code must not introduce local-time timestamps into persisted job fields.
 
 ## Worker implementation boundaries
 
-The model provides persistence fields and database-level invariants. It does not implement worker behavior.
+The `Job` model provides persistence fields and database-level invariants. It does not implement worker execution behavior; `WorkerRuntime` and worker services implement execution behavior while preserving these contracts.
 
-The following capabilities require separate implementation and verification:
+Implemented (outside this model):
 
 - Eligible-job discovery.
-- Atomic job claiming.
-- Lease-token generation and ownership verification.
-- Lease renewal and heartbeat policy.
-- Job handler dispatch.
+- Atomic job claiming and lease acquisition.
+- Lease-token generation and lease-token ownership verification/fencing in terminal persistence paths.
+- Worker runtime execution and handler dispatch.
 - Execution timeout handling.
-- Retry scheduling.
-- Abandoned-job recovery.
 - Safe terminal-state transitions.
 - Graceful worker shutdown.
+
+Implemented but not wired into `WorkerRuntime`:
+
+- Heartbeat renewal service.
+- Expired-lease recovery/reaper service.
+
+Still not implemented:
+
+- Retry backoff scheduling.
+- Automatic retry field-reset/scheduling helper (manual requeue support remains distinct).
 
 These behaviors must preserve the lifecycle registry, attempt budget, transaction ownership, and lease-fencing contracts.
 

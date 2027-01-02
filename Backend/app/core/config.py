@@ -1,17 +1,25 @@
 import ipaddress
 import json
+import math
 import re
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from cryptography.fernet import Fernet
-from pydantic import field_validator, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 ENV_FILE_PATH = BACKEND_DIR / ".env"
 MAX_ANALYSIS_TOOL_CONCURRENCY = 8
+# PyMySQL rejects connect_timeout values outside this range.
+PYMYSQL_MAX_CONNECT_TIMEOUT_SECONDS = 31_536_000
+# Configuration heuristic: heartbeat attempt budgets stay at most half of the
+# shutdown grace and lease windows. These are not hard real-time deadlines.
+_WORKER_DB_TIMEOUT_HEURISTIC_FACTOR = 2
+# Hard upper bound on retries after the initial Groq inference request.
+MAX_ANALYSIS_PROVIDER_RETRIES = 5
 
 
 class Settings(BaseSettings):
@@ -51,7 +59,11 @@ class Settings(BaseSettings):
     SESSION_COOKIE_SAMESITE: Literal["lax", "strict", "none"] = "lax"
 
     # Analysis Engine
-    ANALYSIS_PROVIDER: Literal["noop"] = "noop"
+    ANALYSIS_PROVIDER: Literal["noop", "groq"] = "noop"
+    ANALYSIS_GROQ_API_KEY: SecretStr = SecretStr("")
+    ANALYSIS_GROQ_MODEL: str = "openai/gpt-oss-120b"
+    ANALYSIS_PROVIDER_TIMEOUT_SECONDS: int = 20
+    ANALYSIS_PROVIDER_MAX_RETRIES: int = 2
     ANALYSIS_MAX_FILES: int = 250
     ANALYSIS_MAX_RAW_FINDINGS: int = 1_000
     ANALYSIS_MAX_PERSISTED_FINDINGS: int = 500
@@ -68,6 +80,22 @@ class Settings(BaseSettings):
     WORKER_LEASE_SECONDS: int = 300
     WORKER_SHUTDOWN_GRACE_SECONDS: int = 30
     WORKER_ID: str = ""
+
+    # Worker-owned database engine (recovery, claim, handlers, terminal persistence)
+    WORKER_DB_CONNECT_TIMEOUT_SECONDS: float = 10
+    WORKER_DB_READ_TIMEOUT_SECONDS: float = 60
+    WORKER_DB_WRITE_TIMEOUT_SECONDS: float = 60
+    WORKER_DB_POOL_TIMEOUT_SECONDS: float = 10
+    WORKER_DB_POOL_SIZE: int = 3
+    WORKER_DB_MAX_OVERFLOW: int = 5
+
+    # Isolated heartbeat engine (tight driver I/O timeouts and dedicated small pool)
+    WORKER_HEARTBEAT_CONNECT_TIMEOUT_SECONDS: float = 2
+    WORKER_HEARTBEAT_READ_TIMEOUT_SECONDS: float = 2
+    WORKER_HEARTBEAT_WRITE_TIMEOUT_SECONDS: float = 2
+    WORKER_HEARTBEAT_POOL_TIMEOUT_SECONDS: float = 1
+    WORKER_HEARTBEAT_POOL_SIZE: int = 1
+    WORKER_HEARTBEAT_MAX_OVERFLOW: int = 0
 
     DATABASE_URL: str
 
@@ -97,9 +125,48 @@ class Settings(BaseSettings):
         return value
 
     @field_validator(
+        "ANALYSIS_PROVIDER_TIMEOUT_SECONDS",
+        "ANALYSIS_PROVIDER_MAX_RETRIES",
+        mode="before",
+    )
+    @classmethod
+    def validate_analysis_provider_int_fields(cls, value: object, info) -> object:
+        """Reject booleans and accept integer strings for provider settings."""
+
+        field_name = info.field_name
+
+        if isinstance(value, bool):
+            raise TypeError(f"{field_name} must be an integer")
+
+        if isinstance(value, str):
+            stripped = value.strip()
+            if re.fullmatch(r"[+-]?\d+", stripped):
+                return int(stripped)
+
+        return value
+
+    @field_validator("ANALYSIS_GROQ_MODEL")
+    @classmethod
+    def validate_analysis_groq_model(cls, value: str) -> str:
+        """Validate model identifiers without echoing the supplied value."""
+
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
+            raise ValueError("ANALYSIS_GROQ_MODEL must be a valid model identifier")
+
+        return value
+
+    @field_validator(
         "WORKER_POLL_INTERVAL_SECONDS",
         "WORKER_LEASE_SECONDS",
         "WORKER_SHUTDOWN_GRACE_SECONDS",
+        "WORKER_DB_CONNECT_TIMEOUT_SECONDS",
+        "WORKER_DB_READ_TIMEOUT_SECONDS",
+        "WORKER_DB_WRITE_TIMEOUT_SECONDS",
+        "WORKER_DB_POOL_TIMEOUT_SECONDS",
+        "WORKER_HEARTBEAT_CONNECT_TIMEOUT_SECONDS",
+        "WORKER_HEARTBEAT_READ_TIMEOUT_SECONDS",
+        "WORKER_HEARTBEAT_WRITE_TIMEOUT_SECONDS",
+        "WORKER_HEARTBEAT_POOL_TIMEOUT_SECONDS",
         mode="before",
     )
     @classmethod
@@ -125,6 +192,32 @@ class Settings(BaseSettings):
                 return int(stripped)
 
             raise ValueError(f"{field_name} must be a valid number")
+
+        return value
+
+    @field_validator(
+        "WORKER_DB_POOL_SIZE",
+        "WORKER_DB_MAX_OVERFLOW",
+        "WORKER_HEARTBEAT_POOL_SIZE",
+        "WORKER_HEARTBEAT_MAX_OVERFLOW",
+        mode="before",
+    )
+    @classmethod
+    def validate_worker_pool_int_fields(cls, value: object, info) -> object:
+        """Reject booleans and accept integer strings for pool sizing fields."""
+
+        field_name = info.field_name
+
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004
+                f"{field_name} must be an integer"
+            )
+
+        if isinstance(value, str):
+            stripped = value.strip()
+            if re.fullmatch(r"[+-]?\d+", stripped):
+                return int(stripped)
+            raise ValueError(f"{field_name} must be an integer")
 
         return value
 
@@ -331,6 +424,124 @@ class Settings(BaseSettings):
 
             if not re.fullmatch(r"[A-Za-z0-9._:-]+", self.WORKER_ID):
                 raise ValueError("WORKER_ID contains invalid characters")
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_worker_database_timeouts(self) -> "Settings":
+        """Validate isolated worker/heartbeat engine timeouts and pool sizing.
+
+        PyMySQL socket timeouts are per socket operation, not end-to-end thread
+        deadlines; the budget checks below are conservative configuration
+        heuristics only.
+        """
+
+        timeout_fields = (
+            "WORKER_DB_CONNECT_TIMEOUT_SECONDS",
+            "WORKER_DB_READ_TIMEOUT_SECONDS",
+            "WORKER_DB_WRITE_TIMEOUT_SECONDS",
+            "WORKER_DB_POOL_TIMEOUT_SECONDS",
+            "WORKER_HEARTBEAT_CONNECT_TIMEOUT_SECONDS",
+            "WORKER_HEARTBEAT_READ_TIMEOUT_SECONDS",
+            "WORKER_HEARTBEAT_WRITE_TIMEOUT_SECONDS",
+            "WORKER_HEARTBEAT_POOL_TIMEOUT_SECONDS",
+        )
+        for field_name in timeout_fields:
+            value = getattr(self, field_name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{field_name} must be finite and positive")
+
+        for field_name in (
+            "WORKER_DB_CONNECT_TIMEOUT_SECONDS",
+            "WORKER_HEARTBEAT_CONNECT_TIMEOUT_SECONDS",
+        ):
+            if getattr(self, field_name) > PYMYSQL_MAX_CONNECT_TIMEOUT_SECONDS:
+                raise ValueError(
+                    f"{field_name} cannot exceed {PYMYSQL_MAX_CONNECT_TIMEOUT_SECONDS} seconds"
+                )
+
+        for field_name in (
+            "WORKER_DB_POOL_SIZE",
+            "WORKER_HEARTBEAT_POOL_SIZE",
+        ):
+            if getattr(self, field_name) < 1:
+                raise ValueError(f"{field_name} must be at least 1")
+
+        for field_name in (
+            "WORKER_DB_MAX_OVERFLOW",
+            "WORKER_HEARTBEAT_MAX_OVERFLOW",
+        ):
+            if getattr(self, field_name) < 0:
+                raise ValueError(f"{field_name} must be nonnegative")
+
+        # connect_args supply these PyMySQL timeouts; URL query duplicates
+        # would silently collide or raise TypeError inside pymysql.connect.
+        query_keys = set(parse_qs(urlsplit(self.DATABASE_URL).query))
+        duplicate_timeout_args = query_keys.intersection(
+            {"connect_timeout", "read_timeout", "write_timeout"}
+        )
+        if duplicate_timeout_args:
+            raise ValueError(
+                "DATABASE_URL must not specify "
+                + ", ".join(sorted(duplicate_timeout_args))
+                + " when worker connect_args configure PyMySQL timeouts"
+            )
+
+        heartbeat_budget = (
+            self.WORKER_HEARTBEAT_POOL_TIMEOUT_SECONDS
+            + self.WORKER_HEARTBEAT_CONNECT_TIMEOUT_SECONDS
+            + self.WORKER_HEARTBEAT_READ_TIMEOUT_SECONDS
+            + self.WORKER_HEARTBEAT_WRITE_TIMEOUT_SECONDS
+        )
+        if (
+            heartbeat_budget * _WORKER_DB_TIMEOUT_HEURISTIC_FACTOR
+            > self.WORKER_LEASE_SECONDS
+        ):
+            raise ValueError(
+                "WORKER_HEARTBEAT timeout values are too large for WORKER_LEASE_SECONDS"
+            )
+        # WORKER_SHUTDOWN_GRACE_SECONDS == 0 disables graceful draining entirely.
+        if self.WORKER_SHUTDOWN_GRACE_SECONDS > 0:
+            if (
+                heartbeat_budget * _WORKER_DB_TIMEOUT_HEURISTIC_FACTOR
+                > self.WORKER_SHUTDOWN_GRACE_SECONDS
+            ):
+                raise ValueError(
+                    "WORKER_HEARTBEAT timeout values are too large for "
+                    "WORKER_SHUTDOWN_GRACE_SECONDS"
+                )
+            if (
+                self.WORKER_DB_POOL_TIMEOUT_SECONDS
+                >= self.WORKER_SHUTDOWN_GRACE_SECONDS
+            ):
+                raise ValueError(
+                    "WORKER_DB_POOL_TIMEOUT_SECONDS must be smaller than "
+                    "WORKER_SHUTDOWN_GRACE_SECONDS"
+                )
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_analysis_provider_settings(self) -> "Settings":
+        if self.ANALYSIS_PROVIDER_TIMEOUT_SECONDS <= 0:
+            raise ValueError("ANALYSIS_PROVIDER_TIMEOUT_SECONDS must be positive")
+
+        if self.ANALYSIS_PROVIDER_MAX_RETRIES < 0:
+            raise ValueError("ANALYSIS_PROVIDER_MAX_RETRIES must not be negative")
+
+        if self.ANALYSIS_PROVIDER_MAX_RETRIES > MAX_ANALYSIS_PROVIDER_RETRIES:
+            raise ValueError(
+                "ANALYSIS_PROVIDER_MAX_RETRIES cannot exceed "
+                f"{MAX_ANALYSIS_PROVIDER_RETRIES}"
+            )
+
+        if self.ANALYSIS_PROVIDER == "groq" and (
+            not isinstance(self.ANALYSIS_GROQ_API_KEY, SecretStr)
+            or not self.ANALYSIS_GROQ_API_KEY.get_secret_value().strip()
+        ):
+            raise ValueError(
+                "ANALYSIS_GROQ_API_KEY is required when ANALYSIS_PROVIDER is groq"
+            )
 
         return self
 

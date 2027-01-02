@@ -24,8 +24,11 @@ The verified migration chain is:
 | `d2e3f4a5b6c7` | Remove temporary `job_kind` default | `c1f2a3b4d5e6` |
 | `e5f6a7b8c9d0` | Job attempt-budget CHECK constraint | `d2e3f4a5b6c7` |
 | `f6a7b8c9d0e1` | Job string collation hardening | `e5f6a7b8c9d0` |
+| `9c432d0069fc` | Immutable repository snapshots | `f6a7b8c9d0e1` |
+| `a7b8c9d0e1f2` | Harden existing repository snapshots schema | `9c432d0069fc` |
+| `c9d0e1f2a3b4` | Add nullable unique `job_id` to `analysis_runs` | `a7b8c9d0e1f2` |
 
-**Verified file-based migration head:** `f6a7b8c9d0e1`.
+**Verified file-based Alembic head:** `c9d0e1f2a3b4`.
 
 This identifies the head in the inspected migration files. It does not establish the migration version currently applied to any deployed database.
 
@@ -295,7 +298,7 @@ This document is based on inspection of the existing Alembic migration files and
 
 Verified:
 
-- Complete file-based revision chain.
+- Complete file-based 13-revision Alembic chain through head `c9d0e1f2a3b4`.
 - Initial jobs table migration.
 - Lifecycle foundation fields.
 - Expand-contract deployment requirements.

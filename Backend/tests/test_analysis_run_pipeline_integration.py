@@ -576,7 +576,8 @@ def test_happy_path_through_real_worker_registry_runtime_and_persistence(
     assert any(event.get("event") == "job.succeeded" for event in events)
     assert any(event.get("event") == "job.started" for event in events)
     assert audit.written_tables == {"jobs", "analysis_runs"}
-    assert audit.commit_events == ["commit", "commit", "commit"]
+    # Recovery scan, claim, handler persistence, and terminal completion.
+    assert audit.commit_events == ["commit", "commit", "commit", "commit"]
     _assert_no_leaks(audit)
 
 

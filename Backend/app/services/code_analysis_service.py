@@ -8,9 +8,11 @@ terminal outcome.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from app.core.analysis_config import (
+    AIProviderConfig,
     AnalysisConfig,
     analysis_config_from_settings,
 )
@@ -30,9 +32,9 @@ from app.schemas.repository_code import RepositoryCodeSnapshot
 from app.services.ai_provider import (
     AIProvider,
     AIProviderError,
-    NoopProvider,
     build_minimal_context,
 )
+from app.services.ai_provider_factory import build_ai_provider
 from app.services.analysis_input_service import (
     AnalysisInputError,
     bind_analysis_input,
@@ -93,10 +95,16 @@ class CodeAnalysisService:
         understanding_service: CodeUnderstandingService | None = None,
         static_service: StaticAnalysisService | None = None,
         provider: AIProvider | None = None,
+        provider_factory: Callable[[AIProviderConfig], AIProvider] | None = None,
     ) -> None:
         self.config = config or analysis_config_from_settings(settings)
         self.persistence = persistence
-        self.provider = provider or NoopProvider()
+        selected_factory = (
+            provider_factory if provider_factory is not None else build_ai_provider
+        )
+        self.provider = (
+            provider if provider is not None else selected_factory(self.config.ai)
+        )
 
         understanding_config = CodeUnderstandingConfig(
             max_source_chars=self.config.limits.max_source_chars,
@@ -192,7 +200,9 @@ class CodeAnalysisService:
         ai_ok = True
 
         if self.provider.requires_context:
-            context = build_minimal_context(input_data, static_result.findings)
+            context = build_minimal_context(
+                input_data, static_result.findings, self.config.limits
+            )
         else:
             context = None
 

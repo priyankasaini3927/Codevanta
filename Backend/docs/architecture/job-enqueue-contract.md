@@ -26,8 +26,8 @@ It returns the newly created `Job` or an existing matching job.
 
 | Job type | Payload schema | Required fields |
 |---|---|---|
-| `repo_snapshot_sync` | `RepoSnapshotSyncPayload` | `repository_id` |
-| `analysis_run` | `AnalysisRunPayload` | `repository_id`, `commit_sha` |
+| `repo_snapshot_sync` | `RepoSnapshotSyncPayload` | `repository_id`, `user_id` |
+| `analysis_run` | `AnalysisRunPayload` | `repository_id`, `user_id`, `commit_sha` |
 
 The service requires the job type to exist in both the executable lifecycle registry and its payload-model registry.
 
@@ -122,7 +122,7 @@ New jobs start with:
 
 Attempts count execution starts or claims already consumed, not completed runs.
 
-A future claim operation must increment attempts atomically.
+The claim operation increments `attempts` atomically.
 
 Lease expiry and abandoned-job recovery must not consume another attempt for an execution start already counted.
 
@@ -195,7 +195,7 @@ The enqueue service does not implement:
 - Abandoned-job recovery.
 - Worker shutdown.
 
-These capabilities belong to separate worker components.
+Implemented worker capabilities reside in `app.worker`, including discovery, atomic claim, lease acquisition, dispatch/runtime execution, timeout handling, and graceful shutdown. Heartbeat renewal and expired-lease recovery/reaper services exist, but are not wired into `WorkerRuntime`. Retry backoff scheduling remains unimplemented.
 
 ## Change requirements
 

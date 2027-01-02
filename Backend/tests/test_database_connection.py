@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import (
     Column,
     DateTime,
@@ -23,11 +24,16 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 
+from app.core.config import Settings
+from app.database import connection as connection_module
+from app.database import session as session_module
 from app.database.connection import (
     MYSQL_UTC_TIME_ZONE,
     create_configured_engine,
+    create_heartbeat_engine,
+    create_worker_engine,
     register_mysql_utc,
     set_mysql_session_utc,
 )
@@ -98,10 +104,130 @@ def test_mysql_registration_is_idempotent() -> None:
 
 
 def test_runtime_engine_uses_the_shared_factory() -> None:
-    from app.database import connection as connection_module
-
     assert isinstance(connection_module.engine, Engine)
     assert event.contains(connection_module.engine, "connect", set_mysql_session_utc)
+
+
+_TEST_SETTINGS = Settings(
+    DATABASE_URL="mysql+pymysql://scratch_user:scratch_pass@localhost:3306/scratch"
+)
+
+
+def test_worker_and_heartbeat_engines_apply_utc_listener() -> None:
+    worker_engine = create_worker_engine(_TEST_SETTINGS)
+    heartbeat_engine = create_heartbeat_engine(_TEST_SETTINGS)
+    try:
+        assert worker_engine is not heartbeat_engine
+        assert worker_engine is not connection_module.engine
+        assert heartbeat_engine is not connection_module.engine
+        assert event.contains(worker_engine, "connect", set_mysql_session_utc)
+        assert event.contains(heartbeat_engine, "connect", set_mysql_session_utc)
+        assert connection_module.register_mysql_utc(worker_engine) is True
+        assert connection_module.register_mysql_utc(heartbeat_engine) is True
+
+        worker_factory = session_module.create_worker_session_factory(worker_engine)
+        heartbeat_factory = session_module.create_heartbeat_session_factory(
+            heartbeat_engine
+        )
+        assert worker_factory.kw["bind"] is worker_engine
+        assert heartbeat_factory.kw["bind"] is heartbeat_engine
+        assert worker_factory.kw["autoflush"] is False
+        assert worker_factory.kw["autocommit"] is False
+        assert heartbeat_factory.kw["autoflush"] is False
+        assert heartbeat_factory.kw["autocommit"] is False
+        assert session_module.SessionLocal.kw["bind"] is connection_module.engine
+    finally:
+        worker_engine.dispose()
+        heartbeat_engine.dispose()
+
+
+def test_worker_and_heartbeat_engines_have_isolated_pool_and_timeout_config() -> None:
+    with patch.object(
+        connection_module,
+        "create_engine",
+        wraps=connection_module.create_engine,
+    ) as create_engine_mock:
+        worker_engine = create_worker_engine(_TEST_SETTINGS)
+        heartbeat_engine = create_heartbeat_engine(_TEST_SETTINGS)
+    try:
+        worker_kwargs = create_engine_mock.call_args_list[0].kwargs
+        heartbeat_kwargs = create_engine_mock.call_args_list[1].kwargs
+
+        assert worker_engine.pool.size() == _TEST_SETTINGS.WORKER_DB_POOL_SIZE
+        assert worker_engine.pool._max_overflow == _TEST_SETTINGS.WORKER_DB_MAX_OVERFLOW
+        assert worker_engine.pool._timeout == _TEST_SETTINGS.WORKER_DB_POOL_TIMEOUT_SECONDS
+        assert heartbeat_engine.pool.size() == _TEST_SETTINGS.WORKER_HEARTBEAT_POOL_SIZE
+        assert (
+            heartbeat_engine.pool._max_overflow
+            == _TEST_SETTINGS.WORKER_HEARTBEAT_MAX_OVERFLOW
+        )
+        assert (
+            heartbeat_engine.pool._timeout
+            == _TEST_SETTINGS.WORKER_HEARTBEAT_POOL_TIMEOUT_SECONDS
+        )
+
+        for kwargs in (worker_kwargs, heartbeat_kwargs):
+            assert kwargs["pool_pre_ping"] is True
+            assert kwargs["pool_recycle"] == 1800
+            assert kwargs["echo"] is _TEST_SETTINGS.SQL_ECHO
+
+        assert worker_kwargs["pool_size"] == _TEST_SETTINGS.WORKER_DB_POOL_SIZE
+        assert worker_kwargs["max_overflow"] == _TEST_SETTINGS.WORKER_DB_MAX_OVERFLOW
+        assert worker_kwargs["pool_timeout"] == _TEST_SETTINGS.WORKER_DB_POOL_TIMEOUT_SECONDS
+        assert worker_kwargs["connect_args"] == {
+            "connect_timeout": _TEST_SETTINGS.WORKER_DB_CONNECT_TIMEOUT_SECONDS,
+            "read_timeout": _TEST_SETTINGS.WORKER_DB_READ_TIMEOUT_SECONDS,
+            "write_timeout": _TEST_SETTINGS.WORKER_DB_WRITE_TIMEOUT_SECONDS,
+        }
+        assert all(isinstance(v, float) for v in worker_kwargs["connect_args"].values())
+
+        assert heartbeat_kwargs["pool_size"] == _TEST_SETTINGS.WORKER_HEARTBEAT_POOL_SIZE
+        assert (
+            heartbeat_kwargs["max_overflow"]
+            == _TEST_SETTINGS.WORKER_HEARTBEAT_MAX_OVERFLOW
+        )
+        assert (
+            heartbeat_kwargs["pool_timeout"]
+            == _TEST_SETTINGS.WORKER_HEARTBEAT_POOL_TIMEOUT_SECONDS
+        )
+        assert heartbeat_kwargs["connect_args"] == {
+            "connect_timeout": _TEST_SETTINGS.WORKER_HEARTBEAT_CONNECT_TIMEOUT_SECONDS,
+            "read_timeout": _TEST_SETTINGS.WORKER_HEARTBEAT_READ_TIMEOUT_SECONDS,
+            "write_timeout": _TEST_SETTINGS.WORKER_HEARTBEAT_WRITE_TIMEOUT_SECONDS,
+        }
+        assert all(isinstance(v, float) for v in heartbeat_kwargs["connect_args"].values())
+
+        # Dialect args must not include duplicate PyMySQL timeout kwargs.
+        for engine in (worker_engine, heartbeat_engine):
+            _, dialect_kwargs = engine.dialect.create_connect_args(
+                make_url(_TEST_SETTINGS.DATABASE_URL)
+            )
+            assert not set(dialect_kwargs).intersection(
+                {"connect_timeout", "read_timeout", "write_timeout"}
+            )
+    finally:
+        worker_engine.dispose()
+        heartbeat_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "key", ["connect_timeout", "read_timeout", "write_timeout"]
+)
+@pytest.mark.parametrize(
+    "factory", [create_worker_engine, create_heartbeat_engine]
+)
+def test_worker_engines_reject_duplicate_url_timeout_args(factory, key: str) -> None:
+    url = f"{_TEST_SETTINGS.DATABASE_URL}?{key}=5"
+    with pytest.raises(ValueError, match="DATABASE_URL must not specify"):
+        factory(_TEST_SETTINGS, url=url)
+
+
+def test_api_engine_remains_unchanged() -> None:
+    assert connection_module.engine.pool._pre_ping is True
+    assert connection_module.engine.pool._recycle == 1800
+    assert connection_module.engine.pool.size() == 5
+    assert connection_module.engine.pool._max_overflow == 10
+    assert connection_module.engine.pool._timeout == 30
 
 
 def test_alembic_engine_uses_the_shared_factory() -> None:
